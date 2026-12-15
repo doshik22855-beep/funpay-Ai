@@ -828,9 +828,10 @@ class TelegramAssistantBot:
 
     async def _try_forward_admin_reply(self, message: Message) -> bool:
         """Handle admin Reply to `[TEACH_PROMPT]` (save rule) or `[FP#<chat_id>]` (reply on FunPay)."""
-        if not message.from_user or not message.reply_to_message or not message.text:
+        reply_msg = getattr(message, "reply_to_message", None)
+        if not message.from_user or not reply_msg or not message.text:
             return False
-        source_text = message.reply_to_message.text or message.reply_to_message.caption or ""
+        source_text = reply_msg.text or reply_msg.caption or ""
         if "[TEACH_PROMPT]" in source_text and self._can_teach(message.from_user.id):
             rec = self._save_owner_rule(message.text)
             await message.answer(

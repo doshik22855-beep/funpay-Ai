@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import datetime as dt
 import html
 import logging
 from typing import TYPE_CHECKING
@@ -172,3 +174,52 @@ class FunPayTelegramBridge:
             raise RuntimeError("FunPay-бот сейчас не подключён.")
         catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
         return await sync_profile_lots(self._fp_bot, catalog_path)
+
+    def format_daily_report(self, hours: int = 24) -> str:
+        stats = self.store.get_period_stats(hours=hours)
+        if stats.sales_totals:
+            money_str = ", ".join(f"{val:.2f} {cur}" for cur, val in stats.sales_totals.items())
+        else:
+            money_str = "0 ₽"
+        db_kind = "PostgreSQL (вечная)" if self.store.is_postgres else "SQLite (локальная)"
+        return (
+            f"📊 <b>Сводка FunPay за {stats.hours}ч</b>\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"👥 Покупателей писало: <b>{stats.active_buyers}</b>\n"
+            f"📩 Входящих сообщений: <b>{stats.buyer_messages}</b>\n"
+            f"🤖 Ответов отправлено: <b>{stats.ai_replies}</b>\n"
+            f"🧠 Новых фактов в памяти: <b>{stats.new_memories}</b>\n"
+            f"💰 Новых заказов: <b>{stats.sales_count}</b> ({html.escape(money_str)})\n"
+            f"🗄 База памяти: <i>{db_kind}</i>"
+        )
+
+    async def send_daily_report(self, hours: int = 24) -> bool:
+        if not self._tg_bot or not self.admin_id:
+            return False
+        text = self.format_daily_report(hours=hours)
+        try:
+            await self._tg_bot.send_message(
+                chat_id=self.admin_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Failed to send daily report: %s", exc)
+            return False
+
+    async def daily_report_loop(self) -> None:
+        """Send an automatic daily summary at `daily_report_hour` MSK (UTC+3)."""
+        target_hour = self.settings.daily_report_hour
+        if target_hour < 0 or target_hour > 23:
+            return
+        msk = dt.timezone(dt.timedelta(hours=3))
+        while True:
+            await asyncio.sleep(60)
+            if not self._tg_bot or not self.admin_id:
+                continue
+            now_msk = dt.datetime.now(msk)
+            today_str = now_msk.date().isoformat()
+            if now_msk.hour == target_hour and self.store.get_setting("last_daily_report_date", "") != today_str:
+                if await self.send_daily_report(hours=24):
+                    self.store.set_setting("last_daily_report_date", today_str)

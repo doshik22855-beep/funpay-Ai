@@ -71,6 +71,8 @@ def _make_settings(tmp_path: Path) -> Settings:
         max_global_memories_in_context=5,
         runner_interval=4.0,
         memory_db_path=tmp_path / "mem.db",
+        database_url="",
+        daily_report_hour=21,
         shop_knowledge_path=knowledge,
         log_level="INFO",
     )
@@ -144,5 +146,46 @@ def test_bridge_admin_bind_pause_and_reply_to_funpay(tmp_path: Path):
         assert handled is True
         assert fp_bot.sent == [(260569409, "Привет, я продавец, сейчас выдам!")]
         assert "Отправлено в FunPay чат" in msg.answers[0]
+    finally:
+        store.close()
+
+
+def test_daily_stats_and_report_formatting(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+    try:
+        store.add_message(buyer_key="fp_user:1", chat_id="c1", role="user", text="Сколько стоит?")
+        store.add_message(buyer_key="fp_user:1", chat_id="c1", role="assistant", text="230 ₽")
+        store.add_message(buyer_key="tg_sim:99", chat_id="tg", role="user", text="тест симулятора")
+        store.add_memory(scope="buyer", buyer_key="fp_user:1", fact_key="server", content="Сервер 1")
+        assert store.record_sale(
+            order_id="ORD123",
+            buyer_name="Buyer1",
+            title="Telegram бот",
+            total_value=230.24,
+            currency="₽",
+        )
+        # Duplicate order_id is ignored
+        assert not store.record_sale(
+            order_id="ORD123",
+            buyer_name="Buyer1",
+            title="Telegram бот",
+            total_value=230.24,
+            currency="₽",
+        )
+
+        stats = store.get_period_stats(hours=24)
+        assert stats.active_buyers == 1
+        assert stats.buyer_messages == 1
+        assert stats.ai_replies == 1
+        assert stats.new_memories == 1
+        assert stats.sales_count == 1
+        assert stats.sales_totals["₽"] == 230.24
+
+        bridge = FunPayTelegramBridge(settings, store)
+        report = bridge.format_daily_report(hours=24)
+        assert "Сводка FunPay за 24ч" in report
+        assert "230.24 ₽" in report
+        assert "SQLite" in report
     finally:
         store.close()

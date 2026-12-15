@@ -224,25 +224,37 @@ class FunPayBotRunner:
             return None
 
     async def on_new_sale(self, event: NewSaleEvent, bot: Bot) -> None:
-        """Forward new sale notifications to Telegram admin if bridge is attached."""
-        if not self.bridge:
-            return
+        """Record new sale for daily stats and forward notification to Telegram admin."""
         try:
             preview = await event.get_order_preview()
+            order_id = str(getattr(preview, "id", ""))
             cp = getattr(preview, "counterparty", None)
             buyer_name = str(getattr(cp, "username", "") or "Покупатель")
+            title = str(getattr(preview, "title", "") or "")
             total = getattr(preview, "total", None)
             total_val = getattr(total, "value", None)
-            total_char = getattr(total, "character", "₽") or "₽"
+            total_char = str(getattr(total, "character", "₽") or "₽")
+            total_float = float(total_val) if isinstance(total_val, (int, float)) else None
             total_text = f"{total_val} {total_char}" if total_val is not None else "—"
-            await self.bridge.notify_new_sale(
-                order_id=str(getattr(preview, "id", "")),
-                buyer_name=buyer_name,
-                title=str(getattr(preview, "title", "")),
-                total_text=total_text,
-            )
+
+            if order_id:
+                self.assistant.store.record_sale(
+                    order_id=order_id,
+                    buyer_name=buyer_name,
+                    title=title,
+                    total_value=total_float,
+                    currency=total_char,
+                )
+
+            if self.bridge:
+                await self.bridge.notify_new_sale(
+                    order_id=order_id,
+                    buyer_name=buyer_name,
+                    title=title,
+                    total_text=total_text,
+                )
         except Exception as exc:
-            logger.debug("Could not forward NewSaleEvent to TG: %s", exc)
+            logger.debug("Could not process NewSaleEvent: %s", exc)
 
     async def _flush_batch(self, bot: Bot, chat_key: str) -> None:
         await asyncio.sleep(self.settings.debounce_seconds)

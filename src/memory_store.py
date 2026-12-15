@@ -1,13 +1,14 @@
-"""SQLite persistence for chat history and ChatGPT-style layered memories."""
+"""SQLite & PostgreSQL persistence for chat history, smart memories, and stats."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 MemoryScope = Literal["buyer", "global"]
 
@@ -56,104 +57,235 @@ class TgUserState:
     updated_at: float
 
 
-class MemoryStore:
-    """Thread-safe SQLite store for buyer profiles, chat history, and memories."""
+@dataclass(frozen=True)
+class PeriodStats:
+    """Aggregated bot activity statistics over a rolling time window."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    hours: int
+    buyer_messages: int
+    ai_replies: int
+    active_buyers: int
+    new_memories: int
+    sales_count: int
+    sales_totals: dict[str, float]
+
+
+class MemoryStore:
+    """Thread-safe SQLite/PostgreSQL store for buyers, chat history, memories, and stats."""
+
+    def __init__(self, db_path: str | Path, database_url: str = "") -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self.database_url = (database_url or "").strip()
+        self.is_postgres = self.database_url.startswith(("postgresql://", "postgres://"))
+        self._lock = threading.RLock()
+        self._conn: Any = None
+        self._connect()
         self._init_schema()
 
+    def _connect(self) -> None:
+        if self.is_postgres:
+            import psycopg2
+            from psycopg2.extras import RealDictCursor
+
+            dsn = self.database_url
+            if dsn.startswith("postgres://"):
+                dsn = "postgresql://" + dsn[len("postgres://") :]
+            self._conn = psycopg2.connect(dsn, cursor_factory=RealDictCursor)
+            self._conn.autocommit = False
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+
+    def _prepare_sql(self, sql: str) -> str:
+        return sql.replace("?", "%s") if self.is_postgres else sql
+
+    def _run(self, fn):
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    return fn()
+                except Exception as exc:
+                    if not self.is_postgres or attempt == 1:
+                        try:
+                            self._conn.rollback()
+                        except Exception:
+                            pass
+                        raise
+                    # Reconnect transparently on dropped PostgreSQL socket
+                    import psycopg2
+
+                    if isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError)):
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._connect()
+                        continue
+                    try:
+                        self._conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+
+    def _execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> int:
+        prepared = self._prepare_sql(sql)
+
+        def _op() -> int:
+            cur = self._conn.cursor()
+            cur.execute(prepared, params)
+            rowcount = cur.rowcount
+            self._conn.commit()
+            return rowcount
+
+        return self._run(_op)
+
+    def _insert_returning_id(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> int:
+        if self.is_postgres:
+            prepared = self._prepare_sql(sql.rstrip().rstrip(";") + " RETURNING id;")
+
+            def _op() -> int:
+                cur = self._conn.cursor()
+                cur.execute(prepared, params)
+                row = cur.fetchone()
+                self._conn.commit()
+                return int(row["id"])
+
+            return self._run(_op)
+
+        prepared = self._prepare_sql(sql)
+
+        def _op_sqlite() -> int:
+            cur = self._conn.cursor()
+            cur.execute(prepared, params)
+            last_id = int(cur.lastrowid)
+            self._conn.commit()
+            return last_id
+
+        return self._run(_op_sqlite)
+
+    def _fetchall(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> list[Any]:
+        prepared = self._prepare_sql(sql)
+
+        def _op() -> list[Any]:
+            cur = self._conn.cursor()
+            cur.execute(prepared, params)
+            rows = cur.fetchall()
+            if self.is_postgres:
+                self._conn.commit()
+            return list(rows)
+
+        return self._run(_op)
+
+    def _fetchone(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> Any:
+        prepared = self._prepare_sql(sql)
+
+        def _op() -> Any:
+            cur = self._conn.cursor()
+            cur.execute(prepared, params)
+            row = cur.fetchone()
+            if self.is_postgres:
+                self._conn.commit()
+            return row
+
+        return self._run(_op)
+
     def _init_schema(self) -> None:
-        with self._conn:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS buyers (
-                    buyer_key TEXT PRIMARY KEY,
-                    username TEXT NOT NULL DEFAULT '',
-                    user_id INTEGER,
-                    last_chat_id TEXT NOT NULL DEFAULT '',
-                    updated_at REAL NOT NULL
-                );
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS chat_messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    buyer_key TEXT NOT NULL,
-                    chat_id TEXT NOT NULL,
-                    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
-                    sender_name TEXT NOT NULL DEFAULT '',
-                    text TEXT NOT NULL,
-                    funpay_msg_id INTEGER,
-                    created_at REAL NOT NULL
-                );
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_chat_messages_buyer_created
-                ON chat_messages (buyer_key, created_at DESC, id DESC);
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_messages_funpay_id
-                ON chat_messages (funpay_msg_id)
-                WHERE funpay_msg_id IS NOT NULL;
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS memories (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    scope TEXT NOT NULL CHECK (scope IN ('buyer', 'global')),
-                    buyer_key TEXT,
-                    fact_key TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    tags_json TEXT NOT NULL DEFAULT '[]',
-                    importance INTEGER NOT NULL DEFAULT 3,
-                    recall_count INTEGER NOT NULL DEFAULT 0,
-                    last_recalled_at REAL,
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
-                );
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_memories_scope_buyer
-                ON memories (scope, buyer_key);
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS tg_user_states (
-                    tg_user_id INTEGER PRIMARY KEY,
-                    mode TEXT NOT NULL DEFAULT 'gpt',
-                    model TEXT NOT NULL DEFAULT '',
-                    custom_prompt TEXT NOT NULL DEFAULT '',
-                    sim_delay_seconds REAL NOT NULL DEFAULT 10.0,
-                    show_thinking INTEGER NOT NULL DEFAULT 1,
-                    updated_at REAL NOT NULL
-                );
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS app_settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-                """
-            )
+        pk_col = "BIGSERIAL PRIMARY KEY" if self.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        stmts: list[str] = []
+        if not self.is_postgres:
+            stmts.append("PRAGMA journal_mode=WAL;")
+
+        stmts.extend([
+            """
+            CREATE TABLE IF NOT EXISTS buyers (
+                buyer_key TEXT PRIMARY KEY,
+                username TEXT NOT NULL DEFAULT '',
+                user_id BIGINT,
+                last_chat_id TEXT NOT NULL DEFAULT '',
+                updated_at DOUBLE PRECISION NOT NULL
+            );
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id {pk_col},
+                buyer_key TEXT NOT NULL,
+                chat_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                sender_name TEXT NOT NULL DEFAULT '',
+                text TEXT NOT NULL,
+                funpay_msg_id BIGINT,
+                created_at DOUBLE PRECISION NOT NULL
+            );
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_buyer_created
+            ON chat_messages (buyer_key, created_at DESC, id DESC);
+            """,
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_messages_funpay_id
+            ON chat_messages (funpay_msg_id)
+            WHERE funpay_msg_id IS NOT NULL;
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS memories (
+                id {pk_col},
+                scope TEXT NOT NULL CHECK (scope IN ('buyer', 'global')),
+                buyer_key TEXT,
+                fact_key TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                importance INTEGER NOT NULL DEFAULT 3,
+                recall_count INTEGER NOT NULL DEFAULT 0,
+                last_recalled_at DOUBLE PRECISION,
+                created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            );
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_memories_scope_buyer
+            ON memories (scope, buyer_key);
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS tg_user_states (
+                tg_user_id BIGINT PRIMARY KEY,
+                mode TEXT NOT NULL DEFAULT 'gpt',
+                model TEXT NOT NULL DEFAULT '',
+                custom_prompt TEXT NOT NULL DEFAULT '',
+                sim_delay_seconds DOUBLE PRECISION NOT NULL DEFAULT 10.0,
+                show_thinking INTEGER NOT NULL DEFAULT 1,
+                updated_at DOUBLE PRECISION NOT NULL
+            );
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS sales_events (
+                id {pk_col},
+                order_id TEXT UNIQUE NOT NULL,
+                buyer_name TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                total_value DOUBLE PRECISION,
+                currency TEXT NOT NULL DEFAULT '₽',
+                created_at DOUBLE PRECISION NOT NULL
+            );
+            """,
+        ])
+
+        def _op() -> None:
+            cur = self._conn.cursor()
+            for stmt in stmts:
+                cur.execute(stmt)
+            self._conn.commit()
+
+        self._run(_op)
 
     @staticmethod
-    def _row_to_memory(row: sqlite3.Row) -> MemoryRecord:
+    def _row_to_memory(row: Any) -> MemoryRecord:
         tags_raw = json.loads(row["tags_json"] or "[]")
         return MemoryRecord(
             id=int(row["id"]),
@@ -178,19 +310,18 @@ class MemoryStore:
         chat_id: str = "",
     ) -> None:
         now = time.time()
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO buyers (buyer_key, username, user_id, last_chat_id, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(buyer_key) DO UPDATE SET
-                    username = CASE WHEN excluded.username != '' THEN excluded.username ELSE buyers.username END,
-                    user_id = COALESCE(excluded.user_id, buyers.user_id),
-                    last_chat_id = CASE WHEN excluded.last_chat_id != '' THEN excluded.last_chat_id ELSE buyers.last_chat_id END,
-                    updated_at = excluded.updated_at;
-                """,
-                (buyer_key, username, user_id, chat_id, now),
-            )
+        self._execute(
+            """
+            INSERT INTO buyers (buyer_key, username, user_id, last_chat_id, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(buyer_key) DO UPDATE SET
+                username = CASE WHEN excluded.username != '' THEN excluded.username ELSE buyers.username END,
+                user_id = COALESCE(excluded.user_id, buyers.user_id),
+                last_chat_id = CASE WHEN excluded.last_chat_id != '' THEN excluded.last_chat_id ELSE buyers.last_chat_id END,
+                updated_at = excluded.updated_at;
+            """,
+            (buyer_key, username, user_id, chat_id, now),
+        )
 
     def add_message(
         self,
@@ -205,37 +336,42 @@ class MemoryStore:
         """Persist a chat message. Returns False if funpay_msg_id was already recorded."""
         now = time.time()
         try:
-            with self._conn:
-                self._conn.execute(
-                    """
-                    INSERT INTO chat_messages (buyer_key, chat_id, role, sender_name, text, funpay_msg_id, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (buyer_key, chat_id, role, sender_name, text, funpay_msg_id, now),
-                )
+            self._execute(
+                """
+                INSERT INTO chat_messages (buyer_key, chat_id, role, sender_name, text, funpay_msg_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (buyer_key, chat_id, role, sender_name, text, funpay_msg_id, now),
+            )
             return True
-        except sqlite3.IntegrityError:
-            return False
+        except Exception as exc:
+            # Handle duplicate funpay_msg_id across SQLite and PostgreSQL
+            if "unique" in str(exc).lower() or isinstance(exc, sqlite3.IntegrityError):
+                return False
+            raise
 
     def has_funpay_message(self, funpay_msg_id: int) -> bool:
-        cur = self._conn.execute(
+        row = self._fetchone(
             "SELECT 1 FROM chat_messages WHERE funpay_msg_id = ? LIMIT 1;",
             (funpay_msg_id,),
         )
-        return cur.fetchone() is not None
+        return row is not None
 
     def get_recent_messages(self, buyer_key: str, limit: int = 12) -> list[ChatMessageRecord]:
-        cur = self._conn.execute(
-            """
-            SELECT id, buyer_key, chat_id, role, sender_name, text, funpay_msg_id, created_at
-            FROM chat_messages
-            WHERE buyer_key = ?
-            ORDER BY id DESC
-            LIMIT ?;
-            """,
-            (buyer_key, limit),
+        rows = list(
+            reversed(
+                self._fetchall(
+                    """
+                    SELECT id, buyer_key, chat_id, role, sender_name, text, funpay_msg_id, created_at
+                    FROM chat_messages
+                    WHERE buyer_key = ?
+                    ORDER BY id DESC
+                    LIMIT ?;
+                    """,
+                    (buyer_key, limit),
+                )
+            )
         )
-        rows = list(reversed(cur.fetchall()))
         return [
             ChatMessageRecord(
                 id=int(r["id"]),
@@ -257,7 +393,7 @@ class MemoryStore:
         buyer_key: str | None = None,
     ) -> list[MemoryRecord]:
         if scope == "buyer":
-            cur = self._conn.execute(
+            rows = self._fetchall(
                 """
                 SELECT * FROM memories
                 WHERE scope = 'buyer' AND buyer_key = ?
@@ -266,14 +402,14 @@ class MemoryStore:
                 (buyer_key,),
             )
         else:
-            cur = self._conn.execute(
+            rows = self._fetchall(
                 """
                 SELECT * FROM memories
                 WHERE scope = 'global'
                 ORDER BY importance DESC, updated_at DESC, id DESC;
                 """
             )
-        return [self._row_to_memory(r) for r in cur.fetchall()]
+        return [self._row_to_memory(r) for r in rows]
 
     def find_by_fact_key(
         self,
@@ -283,21 +419,19 @@ class MemoryStore:
         fact_key: str,
     ) -> MemoryRecord | None:
         if scope == "buyer":
-            cur = self._conn.execute(
+            row = self._fetchone(
                 "SELECT * FROM memories WHERE scope = 'buyer' AND buyer_key = ? AND fact_key = ? LIMIT 1;",
                 (buyer_key, fact_key),
             )
         else:
-            cur = self._conn.execute(
+            row = self._fetchone(
                 "SELECT * FROM memories WHERE scope = 'global' AND fact_key = ? LIMIT 1;",
                 (fact_key,),
             )
-        row = cur.fetchone()
         return self._row_to_memory(row) if row else None
 
     def get_memory(self, memory_id: int) -> MemoryRecord | None:
-        cur = self._conn.execute("SELECT * FROM memories WHERE id = ? LIMIT 1;", (memory_id,))
-        row = cur.fetchone()
+        row = self._fetchone("SELECT * FROM memories WHERE id = ? LIMIT 1;", (memory_id,))
         return self._row_to_memory(row) if row else None
 
     def add_memory(
@@ -314,15 +448,13 @@ class MemoryStore:
         clamped_importance = max(1, min(5, int(importance)))
         normalized_buyer = buyer_key if scope == "buyer" else None
         tags_json = json.dumps([str(t).strip().lower() for t in tags if str(t).strip()], ensure_ascii=False)
-        with self._conn:
-            cur = self._conn.execute(
-                """
-                INSERT INTO memories (scope, buyer_key, fact_key, content, tags_json, importance, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (scope, normalized_buyer, fact_key.strip(), content.strip(), tags_json, clamped_importance, now, now),
-            )
-            mem_id = int(cur.lastrowid)
+        mem_id = self._insert_returning_id(
+            """
+            INSERT INTO memories (scope, buyer_key, fact_key, content, tags_json, importance, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (scope, normalized_buyer, fact_key.strip(), content.strip(), tags_json, clamped_importance, now, now),
+        )
         record = self.get_memory(mem_id)
         assert record is not None
         return record
@@ -348,37 +480,27 @@ class MemoryStore:
         )
         new_importance = max(1, min(5, int(importance))) if importance is not None else existing.importance
         now = time.time()
-        with self._conn:
-            self._conn.execute(
-                """
-                UPDATE memories
-                SET fact_key = ?, content = ?, tags_json = ?, importance = ?, updated_at = ?
-                WHERE id = ?;
-                """,
-                (new_fact_key, new_content, new_tags, new_importance, now, memory_id),
-            )
+        self._execute(
+            """
+            UPDATE memories
+            SET fact_key = ?, content = ?, tags_json = ?, importance = ?, updated_at = ?
+            WHERE id = ?;
+            """,
+            (new_fact_key, new_content, new_tags, new_importance, now, memory_id),
+        )
         return self.get_memory(memory_id)
 
     def delete_memory(self, memory_id: int) -> bool:
-        with self._conn:
-            cur = self._conn.execute("DELETE FROM memories WHERE id = ?;", (memory_id,))
-            return cur.rowcount > 0
+        return self._execute("DELETE FROM memories WHERE id = ?;", (memory_id,)) > 0
 
     def clear_buyer_memories(self, buyer_key: str) -> int:
-        with self._conn:
-            cur = self._conn.execute(
-                "DELETE FROM memories WHERE scope = 'buyer' AND buyer_key = ?;",
-                (buyer_key,),
-            )
-            return cur.rowcount
+        return self._execute(
+            "DELETE FROM memories WHERE scope = 'buyer' AND buyer_key = ?;",
+            (buyer_key,),
+        )
 
     def clear_chat_messages(self, buyer_key: str) -> int:
-        with self._conn:
-            cur = self._conn.execute(
-                "DELETE FROM chat_messages WHERE buyer_key = ?;",
-                (buyer_key,),
-            )
-            return cur.rowcount
+        return self._execute("DELETE FROM chat_messages WHERE buyer_key = ?;", (buyer_key,))
 
     def get_tg_state(
         self,
@@ -387,11 +509,10 @@ class MemoryStore:
         default_model: str = "",
         default_sim_delay: float = 10.0,
     ) -> TgUserState:
-        cur = self._conn.execute(
+        row = self._fetchone(
             "SELECT * FROM tg_user_states WHERE tg_user_id = ? LIMIT 1;",
             (tg_user_id,),
         )
-        row = cur.fetchone()
         if row is None:
             return TgUserState(
                 tg_user_id=tg_user_id,
@@ -435,21 +556,20 @@ class MemoryStore:
         new_delay = current.sim_delay_seconds if sim_delay_seconds is None else max(0.0, sim_delay_seconds)
         new_thinking = current.show_thinking if show_thinking is None else show_thinking
         now = time.time()
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO tg_user_states (tg_user_id, mode, model, custom_prompt, sim_delay_seconds, show_thinking, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(tg_user_id) DO UPDATE SET
-                    mode = excluded.mode,
-                    model = excluded.model,
-                    custom_prompt = excluded.custom_prompt,
-                    sim_delay_seconds = excluded.sim_delay_seconds,
-                    show_thinking = excluded.show_thinking,
-                    updated_at = excluded.updated_at;
-                """,
-                (tg_user_id, new_mode, new_model, new_prompt, new_delay, int(new_thinking), now),
-            )
+        self._execute(
+            """
+            INSERT INTO tg_user_states (tg_user_id, mode, model, custom_prompt, sim_delay_seconds, show_thinking, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(tg_user_id) DO UPDATE SET
+                mode = excluded.mode,
+                model = excluded.model,
+                custom_prompt = excluded.custom_prompt,
+                sim_delay_seconds = excluded.sim_delay_seconds,
+                show_thinking = excluded.show_thinking,
+                updated_at = excluded.updated_at;
+            """,
+            (tg_user_id, new_mode, new_model, new_prompt, new_delay, int(new_thinking), now),
+        )
         return self.get_tg_state(tg_user_id, default_model=default_model, default_sim_delay=default_sim_delay)
 
     def mark_recalled(self, memory_ids: list[int]) -> None:
@@ -457,33 +577,30 @@ class MemoryStore:
             return
         now = time.time()
         placeholders = ",".join("?" for _ in memory_ids)
-        with self._conn:
-            self._conn.execute(
-                f"""
-                UPDATE memories
-                SET recall_count = recall_count + 1, last_recalled_at = ?
-                WHERE id IN ({placeholders});
-                """,
-                [now, *memory_ids],
-            )
+        self._execute(
+            f"""
+            UPDATE memories
+            SET recall_count = recall_count + 1, last_recalled_at = ?
+            WHERE id IN ({placeholders});
+            """,
+            [now, *memory_ids],
+        )
 
     def get_setting(self, key: str, default: str = "") -> str:
-        cur = self._conn.execute("SELECT value FROM app_settings WHERE key = ? LIMIT 1;", (key,))
-        row = cur.fetchone()
+        row = self._fetchone("SELECT value FROM app_settings WHERE key = ? LIMIT 1;", (key,))
         return str(row["value"]) if row else default
 
     def set_setting(self, key: str, value: str) -> None:
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO app_settings (key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
-                """,
-                (key, value),
-            )
+        self._execute(
+            """
+            INSERT INTO app_settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+            """,
+            (key, value),
+        )
 
     def list_recent_buyers(self, limit: int = 10) -> list[dict[str, str]]:
-        cur = self._conn.execute(
+        rows = self._fetchall(
             """
             SELECT buyer_key, username, last_chat_id
             FROM buyers
@@ -498,8 +615,99 @@ class MemoryStore:
                 "username": r["username"],
                 "last_chat_id": r["last_chat_id"],
             }
-            for r in cur.fetchall()
+            for r in rows
         ]
+
+    def record_sale(
+        self,
+        *,
+        order_id: str,
+        buyer_name: str,
+        title: str,
+        total_value: float | None,
+        currency: str = "₽",
+    ) -> bool:
+        """Persist a new FunPay sale for daily stats. Returns False if already recorded."""
+        now = time.time()
+        try:
+            self._execute(
+                """
+                INSERT INTO sales_events (order_id, buyer_name, title, total_value, currency, created_at)
+                VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (order_id, buyer_name, title, total_value, currency or "₽", now),
+            )
+            return True
+        except Exception as exc:
+            if "unique" in str(exc).lower() or isinstance(exc, sqlite3.IntegrityError):
+                return False
+            raise
+
+    def get_period_stats(self, hours: int = 24) -> PeriodStats:
+        """Compute FunPay activity and sales summary over the last N hours."""
+        since = time.time() - (max(1, hours) * 3600)
+        msg_rows = self._fetchall(
+            """
+            SELECT role, COUNT(*) AS cnt
+            FROM chat_messages
+            WHERE buyer_key LIKE 'fp_%' AND created_at >= ?
+            GROUP BY role;
+            """,
+            (since,),
+        )
+        buyer_messages = 0
+        ai_replies = 0
+        for row in msg_rows:
+            if row["role"] == "user":
+                buyer_messages = int(row["cnt"])
+            elif row["role"] == "assistant":
+                ai_replies = int(row["cnt"])
+
+        active_row = self._fetchone(
+            """
+            SELECT COUNT(DISTINCT buyer_key) AS cnt
+            FROM chat_messages
+            WHERE buyer_key LIKE 'fp_%' AND created_at >= ?;
+            """,
+            (since,),
+        )
+        active_buyers = int(active_row["cnt"]) if active_row else 0
+
+        mem_row = self._fetchone(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM memories
+            WHERE (buyer_key LIKE 'fp_%' OR scope = 'global') AND created_at >= ?;
+            """,
+            (since,),
+        )
+        new_memories = int(mem_row["cnt"]) if mem_row else 0
+
+        sales_rows = self._fetchall(
+            """
+            SELECT currency, COUNT(*) AS cnt, COALESCE(SUM(total_value), 0) AS total_sum
+            FROM sales_events
+            WHERE created_at >= ?
+            GROUP BY currency;
+            """,
+            (since,),
+        )
+        sales_count = 0
+        sales_totals: dict[str, float] = {}
+        for row in sales_rows:
+            sales_count += int(row["cnt"])
+            cur_sym = str(row["currency"] or "₽")
+            sales_totals[cur_sym] = round(float(row["total_sum"] or 0.0), 2)
+
+        return PeriodStats(
+            hours=hours,
+            buyer_messages=buyer_messages,
+            ai_replies=ai_replies,
+            active_buyers=active_buyers,
+            new_memories=new_memories,
+            sales_count=sales_count,
+            sales_totals=sales_totals,
+        )
 
     def close(self) -> None:
         self._conn.close()

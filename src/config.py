@@ -48,6 +48,8 @@ class Settings:
     max_global_memories_in_context: int
     runner_interval: float
     memory_db_path: Path
+    database_url: str
+    daily_report_hour: int
     shop_knowledge_path: Path
     log_level: str
 
@@ -73,6 +75,15 @@ class Settings:
         max_tokens = max(800, int(os.getenv("AI_MAX_TOKENS", "1200")))
         tg_admin_raw = os.getenv("TELEGRAM_ADMIN_ID", "").strip()
         tg_admin_id = int(tg_admin_raw) if tg_admin_raw.isdigit() else None
+
+        raw_db_url = (
+            os.getenv("DATABASE_URL", "").strip()
+            or os.getenv("POSTGRES_URL", "").strip()
+            or os.getenv("POSTGRESQL_URL", "").strip()
+        )
+        if raw_db_url.startswith("postgres://"):
+            raw_db_url = "postgresql://" + raw_db_url[len("postgres://") :]
+        daily_report_hour = int(os.getenv("DAILY_REPORT_HOUR", "21"))
 
         raw_db_path = os.getenv("MEMORY_DB_PATH", "").strip()
         if raw_db_path:
@@ -120,6 +131,8 @@ class Settings:
             max_global_memories_in_context=max(0, int(os.getenv("MAX_GLOBAL_MEMORIES_IN_CONTEXT", "5"))),
             runner_interval=max(3.0, float(os.getenv("RUNNER_INTERVAL", "4.5"))),
             memory_db_path=db_path,
+            database_url=raw_db_url,
+            daily_report_hour=daily_report_hour,
             shop_knowledge_path=Path(os.getenv("SHOP_KNOWLEDGE_PATH", "knowledge/shop_info.md")),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
         )

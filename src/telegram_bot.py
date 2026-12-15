@@ -13,7 +13,13 @@ from typing import TYPE_CHECKING, Any
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BotCommand,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from src.assistant import FunPayAIAssistant
 from src.config import Settings
@@ -134,6 +140,7 @@ class TelegramAssistantBot:
             InlineKeyboardButton(text=f"⏱ Задержка FP: {int(sim_delay)}с", callback_data="toggle:delay"),
             InlineKeyboardButton(text=think_label, callback_data="toggle:thinking"),
         ])
+        rows.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home")])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _build_model_keyboard(self, current_model: str) -> InlineKeyboardMarkup:
@@ -146,7 +153,45 @@ class TelegramAssistantBot:
                     callback_data=f"model:{model_id}",
                 )
             ])
+        rows.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home")])
         return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _build_home_keyboard(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🎭 Режимы / Симулятор", callback_data="nav:mode"),
+                    InlineKeyboardButton(text="🧠 Модель", callback_data="nav:model"),
+                ],
+                [
+                    InlineKeyboardButton(text="🛒 FunPay панель", callback_data="nav:fp"),
+                    InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="nav:report"),
+                ],
+                [
+                    InlineKeyboardButton(text="🗂 Память", callback_data="nav:memory"),
+                    InlineKeyboardButton(text="⚙️ Статус", callback_data="nav:status"),
+                ],
+            ]
+        )
+
+    def _format_home_text(self, user_id: int, first_name: str) -> str:
+        state = self._get_state(user_id)
+        name = html.escape(first_name or "друг")
+        db_kind = "PostgreSQL" if self.assistant.store.is_postgres else "SQLite"
+        fp_state = (
+            "⏸ пауза" if (self.bridge and self.bridge.paused)
+            else ("🟢 активен" if (self.bridge and self.bridge.fp_ready) else "⚪️ не запущен")
+        )
+        return (
+            f"👋 Привет, <b>{name}</b>! Ассистент на связи.\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"🎭 <b>Режим:</b> {html.escape(_mode_label(state.mode))}\n"
+            f"🧠 <b>Модель:</b> {html.escape(_model_label(state.model))}\n"
+            f"🛒 <b>FunPay:</b> {fp_state} · 🗄 {db_kind}\n"
+            f"━━━━━━━━━━━━━━\n"
+            "📸 <i>Можешь писать текстом или кидать скриншоты — я понимаю картинки!</i>\n\n"
+            "<b>Команды:</b> /mode · /model · /fp · /report · /memory · /status · /reset"
+        )
 
     def _format_mode_text(self, user_id: int) -> str:
         state = self._get_state(user_id)
@@ -164,24 +209,12 @@ class TelegramAssistantBot:
     async def cmd_start(self, message: Message) -> None:
         if not message.from_user:
             return
-        state = self._get_state(message.from_user.id)
-        name = html.escape(message.from_user.first_name or message.from_user.username or "друг")
-        text = (
-            f"Привет, <b>{name}</b>! Бот на связи.\n"
-            f"🎭 <b>Режим:</b> {html.escape(_mode_label(state.mode))}\n"
-            f"🧠 <b>Модель:</b> {html.escape(_model_label(state.model))}\n\n"
-            "<b>Основные команды:</b>\n"
-            "/mode — выбрать режим общения (Свободный GPT, Кодер, Бро, Свой промпт, FunPay)\n"
-            "/model — сменить модель нейросети\n"
-            "/sysprompt текст — задать свой промпт и включить режим ✍️ Свой промпт\n"
-            "/memory — посмотреть умную память симулятора\n"
-            "/thinking — вкл/выкл показ мыслей нейронки и памяти\n"
-            "/fp — панель управления реальным FunPay\n"
-            "/admin — привязать себя как владельца FunPay\n"
-            "/status — посмотреть текущие настройки\n"
-            "/reset — очистить историю диалога"
+        name = message.from_user.first_name or message.from_user.username or "друг"
+        await message.answer(
+            self._format_home_text(message.from_user.id, name),
+            reply_markup=self._build_home_keyboard(),
+            parse_mode=ParseMode.HTML,
         )
-        await message.answer(text, parse_mode=ParseMode.HTML)
 
     def _build_fp_keyboard(self) -> InlineKeyboardMarkup:
         assert self.bridge is not None
@@ -196,8 +229,12 @@ class TelegramAssistantBot:
                 [InlineKeyboardButton(text=pause_btn, callback_data="fp:toggle_pause")],
                 [InlineKeyboardButton(text=notify_btn, callback_data="fp:toggle_notify")],
                 [
+                    InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="fp:report"),
                     InlineKeyboardButton(text="🔄 Обновить лоты", callback_data="fp:sync_lots"),
+                ],
+                [
                     InlineKeyboardButton(text="🧠 Память FunPay", callback_data="fp:memories"),
+                    InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home"),
                 ],
             ]
         )
@@ -253,6 +290,17 @@ class TelegramAssistantBot:
             parse_mode=ParseMode.HTML,
         )
 
+    async def cmd_report(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        if not self.bridge:
+            await message.answer("Отчёты доступны при совместном запуске FunPay + Telegram.")
+            return
+        if not self.bridge.is_admin(message.from_user.id):
+            await message.answer("🔒 Доступ только для владельца. Привяжитесь командой /admin.")
+            return
+        await message.answer(self.bridge.format_daily_report(hours=24), parse_mode=ParseMode.HTML)
+
     async def cmd_mode(self, message: Message) -> None:
         if not message.from_user:
             return
@@ -305,29 +353,26 @@ class TelegramAssistantBot:
         status = "включён ✅" if updated.show_thinking else "выключен ❌"
         await message.answer(f"🧠 Показ мыслей и обновлений памяти теперь <b>{status}</b>.", parse_mode=ParseMode.HTML)
 
-    async def cmd_status(self, message: Message) -> None:
-        if not message.from_user:
-            return
-        state = self._get_state(message.from_user.id)
-        buyer_key = f"tg_sim:{message.from_user.id}"
+    def _format_status_text(self, user_id: int) -> str:
+        state = self._get_state(user_id)
+        buyer_key = f"tg_sim:{user_id}"
         buyer_mems = self.assistant.store.list_memories(scope="buyer", buyer_key=buyer_key)
         global_mems = self.assistant.store.list_memories(scope="global")
         custom_preview = state.custom_prompt[:120] + ("..." if len(state.custom_prompt) > 120 else "")
-        text = (
+        db_kind = "PostgreSQL" if self.assistant.store.is_postgres else "SQLite"
+        return (
             "⚙️ <b>Текущие настройки</b>\n"
             f"🎭 <b>Режим:</b> {html.escape(_mode_label(state.mode))}\n"
             f"🧠 <b>Модель:</b> {html.escape(_model_label(state.model))}\n"
             f"⏱ <b>Задержка FunPay-симулятора:</b> {int(state.sim_delay_seconds)}с\n"
             f"💭 <b>Показ мыслей и памяти:</b> {'ВКЛ' if state.show_thinking else 'ВЫКЛ'}\n"
             f"🗂 <b>Память симулятора:</b> {len(buyer_mems)} личных фактов | {len(global_mems)} общих фишек\n"
+            f"🗄 <b>База данных:</b> {db_kind}\n"
             f"✍️ <b>Свой промпт:</b> {html.escape(custom_preview or 'не задан')}"
         )
-        await message.answer(text, parse_mode=ParseMode.HTML)
 
-    async def cmd_memory(self, message: Message) -> None:
-        if not message.from_user:
-            return
-        buyer_key = f"tg_sim:{message.from_user.id}"
+    def _format_sim_memory_text(self, user_id: int) -> str:
+        buyer_key = f"tg_sim:{user_id}"
         buyer_mems = self.assistant.store.list_memories(scope="buyer", buyer_key=buyer_key)
         global_mems = self.assistant.store.list_memories(scope="global")
 
@@ -346,8 +391,17 @@ class TelegramAssistantBot:
         else:
             for m in global_mems[:15]:
                 lines.append(f"• <code>{html.escape(m.fact_key)}</code>: {html.escape(m.content)}")
+        return "\n".join(lines)
 
-        await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+    async def cmd_status(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        await message.answer(self._format_status_text(message.from_user.id), parse_mode=ParseMode.HTML)
+
+    async def cmd_memory(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        await message.answer(self._format_sim_memory_text(message.from_user.id), parse_mode=ParseMode.HTML)
 
     async def cmd_reset(self, message: Message) -> None:
         if not message.from_user:
@@ -371,6 +425,62 @@ class TelegramAssistantBot:
             return
         uid = callback.from_user.id
         data = callback.data
+
+        if data.startswith("nav:"):
+            target = data.split(":", 1)[1]
+            name = callback.from_user.first_name or callback.from_user.username or "друг"
+            if target == "home":
+                await callback.message.edit_text(
+                    self._format_home_text(uid, name),
+                    reply_markup=self._build_home_keyboard(),
+                    parse_mode=ParseMode.HTML,
+                )
+                await callback.answer()
+                return
+            if target == "mode":
+                state = self._get_state(uid)
+                await callback.message.edit_text(
+                    self._format_mode_text(uid),
+                    reply_markup=self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
+                    parse_mode=ParseMode.HTML,
+                )
+                await callback.answer()
+                return
+            if target == "model":
+                state = self._get_state(uid)
+                await callback.message.edit_text(
+                    f"🧠 <b>Текущая модель:</b> {html.escape(_model_label(state.model))}\n\nВыбери модель:",
+                    reply_markup=self._build_model_keyboard(state.model),
+                    parse_mode=ParseMode.HTML,
+                )
+                await callback.answer()
+                return
+            if target == "fp":
+                if not self.bridge or not self.bridge.is_admin(uid):
+                    await callback.answer("Сначала привяжитесь: /admin код", show_alert=True)
+                    return
+                await callback.message.edit_text(
+                    self._format_fp_text(),
+                    reply_markup=self._build_fp_keyboard(),
+                    parse_mode=ParseMode.HTML,
+                )
+                await callback.answer()
+                return
+            if target == "report":
+                if not self.bridge or not self.bridge.is_admin(uid):
+                    await callback.answer("Сначала привяжитесь: /admin код", show_alert=True)
+                    return
+                await callback.message.answer(self.bridge.format_daily_report(hours=24), parse_mode=ParseMode.HTML)
+                await callback.answer()
+                return
+            if target == "memory":
+                await callback.message.answer(self._format_sim_memory_text(uid), parse_mode=ParseMode.HTML)
+                await callback.answer()
+                return
+            if target == "status":
+                await callback.message.answer(self._format_status_text(uid), parse_mode=ParseMode.HTML)
+                await callback.answer()
+                return
 
         if data.startswith("mode:"):
             new_mode = data.split(":", 1)[1]
@@ -474,6 +584,10 @@ class TelegramAssistantBot:
                     parse_mode=ParseMode.HTML,
                 )
                 await callback.answer("Уведомления обновлены")
+                return
+            if action == "report":
+                await callback.message.answer(self.bridge.format_daily_report(hours=24), parse_mode=ParseMode.HTML)
+                await callback.answer()
                 return
             if action == "sync_lots":
                 try:
@@ -701,6 +815,7 @@ class TelegramAssistantBot:
         router.message.register(self.cmd_reset, Command("reset"))
         router.message.register(self.cmd_admin, Command("admin"))
         router.message.register(self.cmd_fp, Command("fp"))
+        router.message.register(self.cmd_report, Command("report"))
         router.callback_query.register(self.on_callback)
         router.message.register(self.on_photo_message, F.photo)
         router.message.register(self.on_text_message, F.text)
@@ -717,6 +832,18 @@ class TelegramAssistantBot:
         try:
             me = await bot.get_me()
             await bot.delete_webhook(drop_pending_updates=False)
+            await bot.set_my_commands([
+                BotCommand(command="start", description="🏠 Главное меню"),
+                BotCommand(command="mode", description="🎭 Режим и FunPay-симулятор"),
+                BotCommand(command="model", description="🧠 Выбрать модель ИИ"),
+                BotCommand(command="fp", description="🛒 Панель управления FunPay"),
+                BotCommand(command="report", description="📊 Сводка FunPay за 24 часа"),
+                BotCommand(command="memory", description="🗂 Умная память симулятора"),
+                BotCommand(command="thinking", description="💭 Показ мыслей и памяти"),
+                BotCommand(command="status", description="⚙️ Текущие настройки"),
+                BotCommand(command="sysprompt", description="✍️ Свой системный промпт"),
+                BotCommand(command="reset", description="🗑 Очистить диалог"),
+            ])
         except Exception as exc:
             logger.warning("Telegram бот не запущен (проверьте токен BotFather): %s", exc)
             await bot.session.close()

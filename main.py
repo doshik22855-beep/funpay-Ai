@@ -13,7 +13,7 @@ from pathlib import Path
 
 def _ensure_dependencies() -> None:
     """Install requirements automatically if container skipped pip install."""
-    required_modules = ("openai", "funpaybotengine", "aiogram", "dotenv")
+    required_modules = ("openai", "funpaybotengine", "aiogram", "dotenv", "psycopg2")
     missing = [m for m in required_modules if importlib.util.find_spec(m) is None]
     if not missing:
         return
@@ -107,7 +107,7 @@ def _print_memory_summary(store: MemoryStore, buyer_key: str) -> None:
 
 async def run_cli(settings: Settings) -> None:
     """Interactive terminal simulator to test AI responses and ChatGPT-like smart memory."""
-    store = MemoryStore(settings.memory_db_path)
+    store = MemoryStore(settings.memory_db_path, database_url=settings.database_url)
     ai = AIClient(settings)
     assistant = FunPayAIAssistant(settings, store, ai)
 
@@ -202,7 +202,7 @@ async def run_sync(settings: Settings) -> None:
 
 
 async def run_services(settings: Settings, *, funpay: bool, telegram: bool) -> None:
-    store = MemoryStore(settings.memory_db_path)
+    store = MemoryStore(settings.memory_db_path, database_url=settings.database_url)
     ai = AIClient(settings)
     assistant = FunPayAIAssistant(settings, store, ai)
     bridge = FunPayTelegramBridge(settings, store) if (funpay and telegram) else None
@@ -211,6 +211,8 @@ async def run_services(settings: Settings, *, funpay: bool, telegram: bool) -> N
         tasks.append(asyncio.create_task(FunPayBotRunner(settings, assistant, bridge=bridge).run()))
     if telegram:
         tasks.append(asyncio.create_task(TelegramAssistantBot(settings, assistant, bridge=bridge).run()))
+    if bridge is not None:
+        tasks.append(asyncio.create_task(bridge.daily_report_loop()))
     try:
         await asyncio.gather(*tasks)
     finally:

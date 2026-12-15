@@ -42,6 +42,8 @@ def _make_settings(tmp_path: Path) -> Settings:
         max_global_memories_in_context=5,
         runner_interval=4.0,
         memory_db_path=tmp_path / "mem.db",
+        database_url="",
+        daily_report_hour=21,
         shop_knowledge_path=knowledge,
         log_level="INFO",
     )

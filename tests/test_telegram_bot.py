@@ -161,3 +161,67 @@ def test_tg_teach_rule_via_reply_is_always_recalled(tmp_path: Path):
         assert any("Бонус за отзыв" in m.content for m in recalled.global_memories)
     finally:
         store.close()
+
+
+def test_tg_quick_reply_keyboard_and_inline_rule_delete(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+    ai = _FakeAIClient([])
+    assistant = FunPayAIAssistant(settings, store, ai)  # type: ignore[arg-type]
+    tg_bot = TelegramAssistantBot(settings, assistant)
+    fake_bot = _FakeTgBot()
+
+    replies: list[tuple[str, object]] = []
+    edits: list[tuple[str, object]] = []
+    cb_alerts: list[str] = []
+
+    class _QuickMsg:
+        def __init__(self, text: str) -> None:
+            self.from_user = SimpleNamespace(id=202, first_name="Vasya", username="vasya")
+            self.chat = SimpleNamespace(id=202)
+            self.text = text
+            self.reply_to_message = None
+
+        async def answer(self, text: str, **kwargs) -> None:
+            replies.append((text, kwargs.get("reply_markup")))
+
+    class _FakeCbMsg:
+        async def edit_text(self, text: str, **kwargs) -> None:
+            edits.append((text, kwargs.get("reply_markup")))
+
+        async def answer(self, text: str, **kwargs) -> None:
+            replies.append((text, kwargs.get("reply_markup")))
+
+    class _FakeCallback:
+        def __init__(self, uid: int, data: str) -> None:
+            self.from_user = SimpleNamespace(id=uid, first_name="Vasya", username="vasya")
+            self.data = data
+            self.message = _FakeCbMsg()
+
+        async def answer(self, text: str = "", **kwargs) -> None:
+            cb_alerts.append(text)
+
+    try:
+        main_kb = tg_bot._build_main_reply_keyboard()
+        btn_texts = [b.text for row in main_kb.keyboard for b in row]
+        assert "🛒 Пульт FunPay" in btn_texts
+        assert "📜 Правила" in btn_texts
+
+        rec = tg_bot._save_owner_rule("Не давай скидку без согласования")
+        rules_kb = tg_bot._build_rules_keyboard()
+        assert any(
+            btn.callback_data == f"rule_del:{rec.id}"
+            for row in rules_kb.inline_keyboard
+            for btn in row
+        )
+
+        asyncio.run(tg_bot.on_text_message(_QuickMsg("📜 Правила"), fake_bot))  # type: ignore[arg-type]
+        assert len(ai.calls) == 0
+        assert any("Правила, которым вы обучили ИИ" in t for t, _ in replies)
+
+        asyncio.run(tg_bot.on_callback(_FakeCallback(202, f"rule_del:{rec.id}")))  # type: ignore[arg-type]
+        assert store.get_memory(rec.id) is None
+        assert any("удалено" in a for a in cb_alerts)
+        assert any("пока правил нет" in t for t, _ in edits)
+    finally:
+        store.close()

@@ -5,13 +5,13 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from src.ai_client import AIClient
 from src.config import Settings
 from src.memory_engine import SmartMemoryEngine
 from src.memory_store import MemoryStore
-from src.prompts import SELLER_SYSTEM_PROMPT, SPARRING_SYSTEM_PROMPT
+from src.prompts import SELLER_SYSTEM_PROMPT
 from src.text_sanitizer import sanitize_for_funpay
 
 logger = logging.getLogger(__name__)
@@ -64,16 +64,7 @@ class FunPayAIAssistant:
         buyer_name: str,
         memory_block: str,
         lot_context: str | None,
-        persona: Literal["seller", "sparring"] = "seller",
     ) -> str:
-        if persona == "sparring":
-            parts = [SPARRING_SYSTEM_PROMPT]
-            if buyer_name:
-                parts.append(f"Ник собеседника: {buyer_name}")
-            if memory_block:
-                parts.append(f"=== Что ты о нём помнишь (используй для подколов) ===\n{memory_block}")
-            return "\n\n".join(parts)
-
         parts = [SELLER_SYSTEM_PROMPT]
 
         knowledge = _load_shop_knowledge(self.settings.shop_knowledge_path)
@@ -103,7 +94,6 @@ class FunPayAIAssistant:
         lot_context: str | None = None,
         persist_user_message: bool = True,
         model_override: str | None = None,
-        persona: Literal["seller", "sparring"] = "seller",
         image_data_urls: list[str] | None = None,
     ) -> ReplyOutcome:
         """Process incoming buyer message(s) with optional screenshots, generate reply, and update memory."""
@@ -152,7 +142,6 @@ class FunPayAIAssistant:
             buyer_name=buyer_name,
             memory_block=retrieved.format_for_prompt(),
             lot_context=lot_context,
-            persona=persona,
         )
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]

@@ -28,7 +28,7 @@ class Settings:
     funpay_proxy: str | None
     dry_run: bool
     funpay_reply_prefix: str
-    funpay_sparring_users: tuple[str, ...]
+    funpay_exception_users: tuple[str, ...]
 
     telegram_bot_token: str
     telegram_admin_id: int | None
@@ -87,8 +87,14 @@ class Settings:
             funpay_proxy=os.getenv("FUNPAY_PROXY", "").strip() or None,
             dry_run=_parse_bool(os.getenv("DRY_RUN"), True),
             funpay_reply_prefix=os.getenv("FUNPAY_REPLY_PREFIX", "🤖 [AI-ассистент]").strip(),
-            funpay_sparring_users=tuple(
-                u.lower() for u in _parse_csv(os.getenv("FUNPAY_SPARRING_USERS", ""))
+            funpay_exception_users=tuple(
+                dict.fromkeys(
+                    u.lower()
+                    for u in (
+                        *_parse_csv(os.getenv("FUNPAY_EXCEPTION_USERS", "")),
+                        *_parse_csv(os.getenv("FUNPAY_SPARRING_USERS", "")),
+                    )
+                )
             ),
             telegram_bot_token=(
                 os.getenv("TELEGRAM_BOT_TOKEN", "").strip()

@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import aiohttp
 from funpaybotengine import Bot, Dispatcher, Router
@@ -122,18 +122,18 @@ class FunPayBotRunner:
             logger.debug("Failed to fetch currently viewing offer for %s: %s", sender_id, exc)
         return None
 
-    def _is_sparring_user(self, sender_id: int | None, sender_username: str) -> bool:
-        sparring = set(self.settings.funpay_sparring_users)
-        if not sparring:
+    def _is_exception_user(self, sender_id: int | None, sender_username: str) -> bool:
+        exceptions = set(self.settings.funpay_exception_users)
+        if not exceptions:
             return False
-        if sender_username and sender_username.strip().lower() in sparring:
+        if sender_username and sender_username.strip().lower() in exceptions:
             return True
-        if sender_id is not None and str(sender_id) in sparring:
+        if sender_id is not None and str(sender_id) in exceptions:
             return True
         return False
 
     def _is_ignored_purchase_seller(self, sender_id: int | None, sender_username: str) -> bool:
-        if self._is_sparring_user(sender_id, sender_username):
+        if self._is_exception_user(sender_id, sender_username):
             return False
         if sender_id is not None and sender_id in self._ignored_seller_ids:
             return True
@@ -180,13 +180,13 @@ class FunPayBotRunner:
             logger.info(
                 "Фильтр продавцов обновлён: игнорируем %d продавцов из покупок (исключения: %s)",
                 len(self._ignored_seller_usernames),
-                ", ".join(self.settings.funpay_sparring_users) or "нет",
+                ", ".join(self.settings.funpay_exception_users) or "нет",
             )
         except Exception as exc:
             logger.warning("Не удалось обновить список покупок/продаж: %s", exc)
 
     async def on_new_purchase(self, event: NewPurchaseEvent, bot: Bot) -> None:
-        """Automatically add seller from a brand new purchase to ignore list (unless sparring)."""
+        """Automatically add seller from a brand new purchase to ignore list (unless exception)."""
         try:
             preview = await event.get_order_preview()
             cp = getattr(preview, "counterparty", None)
@@ -194,7 +194,7 @@ class FunPayBotRunner:
                 return
             cid = getattr(cp, "id", None)
             cname = str(getattr(cp, "username", "") or "").strip().lower()
-            if self._is_sparring_user(cid, cname):
+            if self._is_exception_user(cid, cname):
                 return
             if cid is not None and cid not in self._sales_buyer_ids:
                 self._ignored_seller_ids.add(int(cid))
@@ -275,15 +275,12 @@ class FunPayBotRunner:
                 else f"fp_chat:{chat_key}"
             )
             buyer_name = batch.sender_username or f"Покупатель {batch.sender_id or chat_key}"
-            is_sparring = self._is_sparring_user(batch.sender_id, batch.sender_username)
-            persona: Literal["seller", "sparring"] = "sparring" if is_sparring else "seller"
-            lot_context = None if is_sparring else await self._fetch_lot_context(bot, batch.sender_id)
+            lot_context = await self._fetch_lot_context(bot, batch.sender_id)
 
             logger.info(
-                "Incoming message batch from %s (chat=%s, mode=%s, imgs=%d): %s",
+                "Incoming message batch from %s (chat=%s, imgs=%d): %s",
                 buyer_name,
                 chat_key,
-                persona,
                 len(image_data_urls),
                 (combined_text or "[скриншот]").replace("\n", " | "),
             )
@@ -308,7 +305,6 @@ class FunPayBotRunner:
                     buyer_name=buyer_name,
                     user_text=combined_text or "[Скриншот]",
                     ai_reply=None,
-                    persona=persona,
                     images=downloaded_images,
                     lot_context=lot_context,
                 )
@@ -323,7 +319,6 @@ class FunPayBotRunner:
                     buyer_user_id=batch.sender_id,
                     funpay_msg_ids=msg_ids,
                     lot_context=lot_context,
-                    persona=persona,
                     image_data_urls=image_data_urls or None,
                 )
             except Exception as exc:
@@ -334,7 +329,7 @@ class FunPayBotRunner:
                 logger.info("Memory updates for %s: %s", buyer_name, "; ".join(outcome.memory_updates))
 
             final_text = outcome.reply_text
-            prefix = "" if is_sparring else self.settings.funpay_reply_prefix
+            prefix = self.settings.funpay_reply_prefix
             if prefix and not final_text.startswith(prefix):
                 final_text = sanitize_for_funpay(f"{prefix}\n{final_text}")
 
@@ -353,7 +348,6 @@ class FunPayBotRunner:
                         buyer_name=buyer_name,
                         user_text=combined_text or "[Скриншот]",
                         ai_reply=f"[DRY_RUN] {final_text}",
-                        persona=persona,
                         images=downloaded_images,
                         lot_context=lot_context,
                     )
@@ -376,7 +370,6 @@ class FunPayBotRunner:
                         buyer_name=buyer_name,
                         user_text=combined_text or "[Скриншот]",
                         ai_reply=final_text,
-                        persona=persona,
                         images=downloaded_images,
                         lot_context=lot_context,
                     )
@@ -393,6 +386,12 @@ class FunPayBotRunner:
         msg_image = (message.image_url or "").strip()
         if not msg_text and not msg_image:
             logger.debug("Skipping empty message %s in chat %s", message.id, message.chat_identifier)
+            return
+
+        # Ignore auto-replies from another AI bot to prevent infinite bot-to-bot loops
+        clean_head = msg_text.lstrip("\u2061\u200b\u200c\u200d🤖 ")
+        if clean_head.startswith("[AI-ассистент]"):
+            logger.info("Пропускаем авто-сообщение чужого AI-бота в чате %s", message.chat_identifier)
             return
 
         if self.assistant.store.has_funpay_message(message.id):

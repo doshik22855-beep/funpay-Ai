@@ -25,7 +25,7 @@ def _make_settings(tmp_path: Path) -> Settings:
         funpay_proxy=None,
         dry_run=True,
         funpay_reply_prefix="🤖 [AI-ассистент]",
-        funpay_sparring_users=("spongeyupi",),
+        funpay_exception_users=("spongeyupi",),
         telegram_bot_token="",
         telegram_admin_id=None,
         telegram_sim_delay_seconds=0.0,

@@ -1,4 +1,6 @@
+import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 from src.ai_client import AIResponse
 from src.assistant import FunPayAIAssistant
@@ -20,7 +22,7 @@ def _make_settings(tmp_path: Path) -> Settings:
         funpay_proxy=None,
         dry_run=True,
         funpay_reply_prefix="🤖 [AI-ассистент]",
-        funpay_sparring_users=("spongeyupi",),
+        funpay_exception_users=("spongeyupi",),
         telegram_bot_token="",
         telegram_admin_id=None,
         telegram_sim_delay_seconds=0.0,
@@ -42,7 +44,7 @@ def _make_settings(tmp_path: Path) -> Settings:
     )
 
 
-def test_ignores_purchase_sellers_except_sparring_user(tmp_path: Path):
+def test_ignores_purchase_sellers_except_exception_user(tmp_path: Path):
     settings = _make_settings(tmp_path)
     store = MemoryStore(settings.memory_db_path)
     try:
@@ -52,10 +54,42 @@ def test_ignores_purchase_sellers_except_sparring_user(tmp_path: Path):
 
         # Normal purchase seller is ignored
         assert runner._is_ignored_purchase_seller(111, "OtherSeller") is True
-        assert runner._is_sparring_user(111, "OtherSeller") is False
+        assert runner._is_exception_user(111, "OtherSeller") is False
 
-        # Exception user spongeyupi is NOT ignored and triggers sparring mode
+        # Exception user spongeyupi is NOT ignored and receives calm normal AI replies
         assert runner._is_ignored_purchase_seller(222, "spongeyupi") is False
-        assert runner._is_sparring_user(222, "SpongeYupi") is True
+        assert runner._is_exception_user(222, "SpongeYupi") is True
+    finally:
+        store.close()
+
+
+def test_skips_other_ai_bot_prefixed_messages(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+
+    async def _run():
+        runner = FunPayBotRunner(settings, FunPayAIAssistant(settings, store, _DummyAI()))  # type: ignore[arg-type]
+
+        class _FakeStorage:
+            async def is_message_sent_by_bot(self, msg_id: int) -> bool:
+                return False
+
+        fake_bot = SimpleNamespace(storage=_FakeStorage(), initialized=True, userid=999)
+        fake_msg = SimpleNamespace(
+            id=555,
+            chat_id=12345,
+            chat_name="users-1-2",
+            chat_identifier=12345,
+            sender_id=222,
+            sender_username="spongeyupi",
+            text="🤖 [AI-ассистент]\nПривет, что нужно?",
+            image_url=None,
+        )
+        event = SimpleNamespace(message=fake_msg)
+        await runner.on_new_message(event, fake_bot)  # type: ignore[arg-type]
+        assert runner._batches == {}
+
+    try:
+        asyncio.run(_run())
     finally:
         store.close()

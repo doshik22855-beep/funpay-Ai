@@ -83,16 +83,14 @@ class FunPayTelegramBridge:
         buyer_name: str,
         user_text: str,
         ai_reply: str | None,
-        persona: str = "seller",
         images: list[tuple[bytes, str]] | None = None,
         lot_context: str | None = None,
     ) -> None:
         if not self._tg_bot or not self.admin_id or not self.notify_enabled:
             return
 
-        mode_tag = "🥊 Спарринг" if persona == "sparring" else "💬 FunPay"
         lines = [
-            f"<b>{mode_tag}</b> · <b>{html.escape(buyer_name)}</b> <code>[FP#{html.escape(chat_id)}]</code>",
+            f"<b>💬 FunPay</b> · <b>{html.escape(buyer_name)}</b> <code>[FP#{html.escape(chat_id)}]</code>",
         ]
         if lot_context:
             lines.append(f"📦 <i>{html.escape(lot_context)}</i>")

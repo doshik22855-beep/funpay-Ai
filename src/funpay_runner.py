@@ -470,14 +470,25 @@ class FunPayBotRunner:
         )
 
         catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
-        if not catalog_path.exists():
-            try:
-                count = await sync_profile_lots(bot, catalog_path)
-                logger.info("Синхронизировано активных лотов в %s: %d", catalog_path, count)
-            except Exception as exc:
-                logger.warning("Не удалось автоматически загрузить лоты профиля: %s", exc)
+        try:
+            count = await sync_profile_lots(bot, catalog_path)
+            logger.info("Синхронизировано активных лотов с профиля в %s: %d", catalog_path, count)
+        except Exception as exc:
+            logger.warning("Не удалось автоматически загрузить лоты профиля: %s", exc)
 
         await self._refresh_counterparties(bot, force=True)
+
+        async def _periodic_lots_sync() -> None:
+            catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
+            while True:
+                await asyncio.sleep(6 * 3600)
+                try:
+                    cnt = await sync_profile_lots(bot, catalog_path)
+                    logger.info("Плановое обновление лотов профиля: %d", cnt)
+                except Exception as exc:
+                    logger.debug("Periodic lots sync skipped: %s", exc)
+
+        sync_task = asyncio.create_task(_periodic_lots_sync())
 
         router = Router(name="ai_assistant_router")
         router.on_new_message(
@@ -497,6 +508,7 @@ class FunPayBotRunner:
         try:
             await bot.listen_events(dp, config=runner_cfg)
         finally:
+            sync_task.cancel()
             for batch in list(self._batches.values()):
                 if batch.timer_task and not batch.timer_task.done():
                     batch.timer_task.cancel()

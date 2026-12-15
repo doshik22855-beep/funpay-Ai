@@ -124,3 +124,40 @@ def test_tg_funpay_simulator_end_to_end_single_loop(tmp_path: Path):
         assert len(store.list_memories(scope="buyer", buyer_key="tg_sim:1001")) == 1
     finally:
         store.close()
+
+
+def test_tg_teach_rule_via_reply_is_always_recalled(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+    ai = _FakeAIClient([])
+    assistant = FunPayAIAssistant(settings, store, ai)  # type: ignore[arg-type]
+    tg_bot = TelegramAssistantBot(settings, assistant)
+
+    replies: list[str] = []
+
+    class _TeachMsg:
+        def __init__(self, text: str, reply_text: str) -> None:
+            self.from_user = SimpleNamespace(id=1001, first_name="Owner", username="owner")
+            self.chat = SimpleNamespace(id=1001)
+            self.text = text
+            self.reply_to_message = SimpleNamespace(text=reply_text, caption=None)
+
+        async def answer(self, text: str, **kwargs) -> None:
+            replies.append(text)
+
+    try:
+        msg = _TeachMsg(
+            text="Бонус за отзыв +10% к заказу",
+            reply_text="🎓 Обучение ИИ под ваш магазин [TEACH_PROMPT]",
+        )
+        handled = asyncio.run(tg_bot._try_forward_admin_reply(msg))  # type: ignore[arg-type]
+        assert handled is True
+        assert "Обучил!" in replies[0]
+
+        recalled = assistant.memory.retrieve(
+            buyer_key="fp_user:55",
+            query_text="привет, сколько стоит?",
+        )
+        assert any("Бонус за отзыв" in m.content for m in recalled.global_memories)
+    finally:
+        store.close()

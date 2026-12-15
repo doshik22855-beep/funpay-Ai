@@ -7,6 +7,7 @@ import html
 import io
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -233,6 +234,10 @@ class TelegramAssistantBot:
                     InlineKeyboardButton(text="🔄 Обновить лоты", callback_data="fp:sync_lots"),
                 ],
                 [
+                    InlineKeyboardButton(text="🎓 Обучить ИИ", callback_data="fp:teach"),
+                    InlineKeyboardButton(text="📜 Правила ИИ", callback_data="fp:rules"),
+                ],
+                [
                     InlineKeyboardButton(text="🧠 Память FunPay", callback_data="fp:memories"),
                     InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home"),
                 ],
@@ -300,6 +305,81 @@ class TelegramAssistantBot:
             await message.answer("🔒 Доступ только для владельца. Привяжитесь командой /admin.")
             return
         await message.answer(self.bridge.format_daily_report(hours=24), parse_mode=ParseMode.HTML)
+
+    def _can_teach(self, user_id: int) -> bool:
+        return self.bridge is None or self.bridge.is_admin(user_id)
+
+    def _save_owner_rule(self, rule_text: str):
+        return self.assistant.store.add_memory(
+            scope="global",
+            buyer_key=None,
+            fact_key=f"owner_rule_{int(time.time() * 1000)}",
+            content=rule_text.strip(),
+            tags=["правило", "обучение"],
+            importance=5,
+        )
+
+    def _format_rules_text(self) -> str:
+        rules = [
+            m for m in self.assistant.store.list_memories(scope="global")
+            if m.fact_key.startswith("owner_rule_")
+        ]
+        lines = ["📜 <b>Правила, которым вы обучили ИИ:</b>", ""]
+        if not rules:
+            lines.append("— пока правил нет.")
+            lines.append("\nДобавьте первое правило командой:\n<code>/teach Не давай скидку больше 50 ₽</code>")
+        else:
+            for r in rules:
+                lines.append(f"• <b>#{r.id}</b> — {html.escape(r.content)}")
+            lines.append("\nУдалить правило: <code>/delrule ID</code>")
+        return "\n".join(lines)
+
+    async def cmd_teach(self, message: Message, command: CommandObject) -> None:
+        if not message.from_user:
+            return
+        if not self._can_teach(message.from_user.id):
+            await message.answer("🔒 Обучать ИИ может только владелец (/admin).")
+            return
+        rule_text = (command.args or "").strip()
+        if not rule_text:
+            await message.answer(
+                "🎓 <b>Обучение ИИ под ваш магазин</b> <code>[TEACH_PROMPT]</code>\n\n"
+                "Отправьте правило командой:\n"
+                "<code>/teach Если просят скидку — вежливо отказывай</code>\n\n"
+                "Или просто сделайте <b>Reply (Ответить)</b> на это сообщение любым правилом — ИИ запомнит его навсегда (и для FunPay, и для симулятора).",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        rec = self._save_owner_rule(rule_text)
+        await message.answer(
+            f"✅ <b>Запомнил правило #{rec.id}!</b>\n{html.escape(rec.content)}",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_rules(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        if not self._can_teach(message.from_user.id):
+            await message.answer("🔒 Доступ только для владельца (/admin).")
+            return
+        await message.answer(self._format_rules_text(), parse_mode=ParseMode.HTML)
+
+    async def cmd_delrule(self, message: Message, command: CommandObject) -> None:
+        if not message.from_user:
+            return
+        if not self._can_teach(message.from_user.id):
+            await message.answer("🔒 Доступ только для владельца (/admin).")
+            return
+        raw_id = (command.args or "").strip().lstrip("#")
+        if not raw_id.isdigit():
+            await message.answer("Укажите ID правила: <code>/delrule 12</code>", parse_mode=ParseMode.HTML)
+            return
+        rec = self.assistant.store.get_memory(int(raw_id))
+        if rec is None or not rec.fact_key.startswith("owner_rule_"):
+            await message.answer("Правило с таким ID не найдено.")
+            return
+        self.assistant.store.delete_memory(rec.id)
+        await message.answer(f"🗑 Правило #{rec.id} удалено.")
 
     async def cmd_mode(self, message: Message) -> None:
         if not message.from_user:
@@ -589,6 +669,19 @@ class TelegramAssistantBot:
                 await callback.message.answer(self.bridge.format_daily_report(hours=24), parse_mode=ParseMode.HTML)
                 await callback.answer()
                 return
+            if action == "teach":
+                await callback.message.answer(
+                    "🎓 <b>Обучение ИИ под ваш магазин</b> <code>[TEACH_PROMPT]</code>\n\n"
+                    "Просто сделайте <b>Reply (Ответить)</b> на это сообщение с любым правилом или ценой/фишкой, либо напишите:\n"
+                    "<code>/teach Бонус за отзыв +10% к заказу</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                await callback.answer()
+                return
+            if action == "rules":
+                await callback.message.answer(self._format_rules_text(), parse_mode=ParseMode.HTML)
+                await callback.answer()
+                return
             if action == "sync_lots":
                 try:
                     cnt = await self.bridge.sync_lots()
@@ -734,12 +827,20 @@ class TelegramAssistantBot:
             await self._send_reply(bot, message.chat.id, body)
 
     async def _try_forward_admin_reply(self, message: Message) -> bool:
-        """If admin replied to a `[FP#<chat_id>]` notification, send the reply to FunPay."""
-        if not self.bridge or not message.from_user or not message.reply_to_message or not message.text:
-            return False
-        if not self.bridge.is_admin(message.from_user.id):
+        """Handle admin Reply to `[TEACH_PROMPT]` (save rule) or `[FP#<chat_id>]` (reply on FunPay)."""
+        if not message.from_user or not message.reply_to_message or not message.text:
             return False
         source_text = message.reply_to_message.text or message.reply_to_message.caption or ""
+        if "[TEACH_PROMPT]" in source_text and self._can_teach(message.from_user.id):
+            rec = self._save_owner_rule(message.text)
+            await message.answer(
+                f"✅ <b>Обучил! Сохранено правило #{rec.id}:</b>\n{html.escape(rec.content)}",
+                parse_mode=ParseMode.HTML,
+            )
+            return True
+
+        if not self.bridge or not self.bridge.is_admin(message.from_user.id):
+            return False
         match = _FP_CHAT_TAG_RE.search(source_text)
         if not match:
             return False
@@ -816,6 +917,9 @@ class TelegramAssistantBot:
         router.message.register(self.cmd_admin, Command("admin"))
         router.message.register(self.cmd_fp, Command("fp"))
         router.message.register(self.cmd_report, Command("report"))
+        router.message.register(self.cmd_teach, Command("teach"))
+        router.message.register(self.cmd_rules, Command("rules"))
+        router.message.register(self.cmd_delrule, Command("delrule"))
         router.callback_query.register(self.on_callback)
         router.message.register(self.on_photo_message, F.photo)
         router.message.register(self.on_text_message, F.text)
@@ -837,6 +941,8 @@ class TelegramAssistantBot:
                 BotCommand(command="mode", description="🎭 Режим и FunPay-симулятор"),
                 BotCommand(command="model", description="🧠 Выбрать модель ИИ"),
                 BotCommand(command="fp", description="🛒 Панель управления FunPay"),
+                BotCommand(command="teach", description="🎓 Обучить ИИ своему правилу"),
+                BotCommand(command="rules", description="📜 Список правил обучения"),
                 BotCommand(command="report", description="📊 Сводка FunPay за 24 часа"),
                 BotCommand(command="memory", description="🗂 Умная память симулятора"),
                 BotCommand(command="thinking", description="💭 Показ мыслей и памяти"),

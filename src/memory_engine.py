@@ -252,6 +252,8 @@ class SmartMemoryEngine:
 
             if action == "delete" and isinstance(target_id, int):
                 rec = self._store.get_memory(target_id)
+                if rec and rec.fact_key.startswith("owner_rule_"):
+                    continue
                 if rec and (rec.scope == "global" or rec.buyer_key == buyer_key):
                     if self._store.delete_memory(target_id):
                         applied.append(f"DELETE #{target_id} ({rec.fact_key})")
@@ -262,6 +264,8 @@ class SmartMemoryEngine:
 
             if action == "update" and isinstance(target_id, int):
                 rec = self._store.get_memory(target_id)
+                if rec and rec.fact_key.startswith("owner_rule_"):
+                    continue
                 if rec and (rec.scope == "global" or rec.buyer_key == buyer_key):
                     updated = self._store.update_memory(
                         target_id,

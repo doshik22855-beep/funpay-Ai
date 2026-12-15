@@ -128,7 +128,7 @@ class Settings:
             debounce_seconds=max(0.5, float(os.getenv("DEBOUNCE_SECONDS", "3.5"))),
             short_term_history_limit=max(2, int(os.getenv("SHORT_TERM_HISTORY_LIMIT", "12"))),
             max_buyer_memories_in_context=max(1, int(os.getenv("MAX_BUYER_MEMORIES_IN_CONTEXT", "8"))),
-            max_global_memories_in_context=max(0, int(os.getenv("MAX_GLOBAL_MEMORIES_IN_CONTEXT", "5"))),
+            max_global_memories_in_context=max(0, int(os.getenv("MAX_GLOBAL_MEMORIES_IN_CONTEXT", "10"))),
             runner_interval=max(3.0, float(os.getenv("RUNNER_INTERVAL", "4.5"))),
             memory_db_path=db_path,
             database_url=raw_db_url,

@@ -1,5 +1,4 @@
 funpaybotengine>=0.7.1,<0.8.0
 aiogram>=3.10.0
-openai>=3.0.0
+openai>=1.0.0
 python-dotenv>=1.0.0
-pytest>=8.0.0

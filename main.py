@@ -4,8 +4,31 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import logging
+import subprocess
 import sys
+from pathlib import Path
+
+
+def _ensure_dependencies() -> None:
+    """Install requirements automatically if container skipped pip install."""
+    required_modules = ("openai", "funpaybotengine", "aiogram", "dotenv")
+    missing = [m for m in required_modules if importlib.util.find_spec(m) is None]
+    if not missing:
+        return
+    req_file = Path(__file__).resolve().parent / "requirements.txt"
+    if not req_file.exists():
+        return
+    print(f"[bootstrap] Installing missing dependencies ({', '.join(missing)})...", flush=True)
+    cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-r", str(req_file)]
+    try:
+        subprocess.check_call(cmd)
+    except subprocess.CalledProcessError:
+        subprocess.check_call([*cmd, "--user"])
+
+
+_ensure_dependencies()
 
 from src.ai_client import AIClient
 from src.assistant import FunPayAIAssistant

@@ -6,18 +6,27 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+import aiohttp
 from funpaybotengine import Bot, Dispatcher, Router
-from funpaybotengine.dispatching.events.builtin_events import NewMessageEvent, NewPurchaseEvent
+from funpaybotengine.dispatching.events.builtin_events import (
+    NewMessageEvent,
+    NewPurchaseEvent,
+    NewSaleEvent,
+)
 from funpaybotengine.dispatching.filters.message_filters import MessageTypeFilter
 from funpaybotengine.runner.config import RunnerConfig
 from funpaybotengine.types import CurrentlyViewingOfferInfo, Message
 
 from src.assistant import FunPayAIAssistant
 from src.config import Settings
+from src.image_utils import MAX_IMAGE_BYTES, bytes_to_data_url
 from src.shop_sync import sync_profile_lots
 from src.text_sanitizer import sanitize_for_funpay
+
+if TYPE_CHECKING:
+    from src.bridge import FunPayTelegramBridge
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +38,7 @@ class _PendingBatch:
     sender_id: int | None
     sender_username: str
     messages: list[tuple[int, str]] = field(default_factory=list)
+    image_urls: list[str] = field(default_factory=list)
     timer_task: asyncio.Task[None] | None = None
 
 
@@ -43,9 +53,15 @@ def _is_private_chat(message: Message) -> bool:
 class FunPayBotRunner:
     """Connects FunPayBotEngine events to FunPayAIAssistant."""
 
-    def __init__(self, settings: Settings, assistant: FunPayAIAssistant) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        assistant: FunPayAIAssistant,
+        bridge: FunPayTelegramBridge | None = None,
+    ) -> None:
         self.settings = settings
         self.assistant = assistant
+        self.bridge = bridge
         self._batches: dict[str, _PendingBatch] = {}
         self._chat_locks: dict[str, asyncio.Lock] = {}
         self._last_sender_by_chat: dict[str, tuple[int | None, str]] = {}
@@ -188,6 +204,46 @@ class FunPayBotRunner:
         except Exception as exc:
             logger.debug("Could not process NewPurchaseEvent counterparty: %s", exc)
 
+    async def _download_image(self, url: str) -> tuple[bytes, str, str] | None:
+        """Download a FunPay chat image and return `(raw_bytes, ext, data_url)`."""
+        try:
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url) as resp:
+                    if resp.status != 200:
+                        logger.warning("Failed to download image %s: HTTP %s", url, resp.status)
+                        return None
+                    data = await resp.content.read(MAX_IMAGE_BYTES + 1)
+                    if not data or len(data) > MAX_IMAGE_BYTES:
+                        logger.warning("Skipped image %s (empty or >8MB)", url)
+                        return None
+                    data_url, ext = bytes_to_data_url(data, resp.headers.get("Content-Type"))
+                    return data, ext, data_url
+        except Exception as exc:
+            logger.warning("Error downloading image %s: %s", url, exc)
+            return None
+
+    async def on_new_sale(self, event: NewSaleEvent, bot: Bot) -> None:
+        """Forward new sale notifications to Telegram admin if bridge is attached."""
+        if not self.bridge:
+            return
+        try:
+            preview = await event.get_order_preview()
+            cp = getattr(preview, "counterparty", None)
+            buyer_name = str(getattr(cp, "username", "") or "Покупатель")
+            total = getattr(preview, "total", None)
+            total_val = getattr(total, "value", None)
+            total_char = getattr(total, "character", "₽") or "₽"
+            total_text = f"{total_val} {total_char}" if total_val is not None else "—"
+            await self.bridge.notify_new_sale(
+                order_id=str(getattr(preview, "id", "")),
+                buyer_name=buyer_name,
+                title=str(getattr(preview, "title", "")),
+                total_text=total_text,
+            )
+        except Exception as exc:
+            logger.debug("Could not forward NewSaleEvent to TG: %s", exc)
+
     async def _flush_batch(self, bot: Bot, chat_key: str) -> None:
         await asyncio.sleep(self.settings.debounce_seconds)
 
@@ -196,9 +252,21 @@ class FunPayBotRunner:
             return
 
         async with self._get_lock(chat_key):
-            combined_text = "\n".join(text for _, text in batch.messages).strip()
+            combined_text = "\n".join(text for _, text in batch.messages if text).strip()
             msg_ids = [msg_id for msg_id, _ in batch.messages]
-            if not combined_text:
+            if not combined_text and not batch.image_urls:
+                return
+
+            downloaded_images: list[tuple[bytes, str]] = []
+            image_data_urls: list[str] = []
+            for img_url in batch.image_urls[:3]:
+                res = await self._download_image(img_url)
+                if res is not None:
+                    raw_bytes, ext, data_url = res
+                    downloaded_images.append((raw_bytes, ext))
+                    image_data_urls.append(data_url)
+
+            if not combined_text and not image_data_urls:
                 return
 
             buyer_key = (
@@ -212,12 +280,39 @@ class FunPayBotRunner:
             lot_context = None if is_sparring else await self._fetch_lot_context(bot, batch.sender_id)
 
             logger.info(
-                "Incoming message batch from %s (chat=%s, mode=%s): %s",
+                "Incoming message batch from %s (chat=%s, mode=%s, imgs=%d): %s",
                 buyer_name,
                 chat_key,
                 persona,
-                combined_text.replace("\n", " | "),
+                len(image_data_urls),
+                (combined_text or "[скриншот]").replace("\n", " | "),
             )
+
+            if self.bridge and self.bridge.paused:
+                self.assistant.store.upsert_buyer(
+                    buyer_key,
+                    username=buyer_name,
+                    user_id=batch.sender_id,
+                    chat_id=chat_key,
+                )
+                self.assistant.store.add_message(
+                    buyer_key=buyer_key,
+                    chat_id=chat_key,
+                    role="user",
+                    text=combined_text or "[Скриншот]",
+                    sender_name=buyer_name,
+                    funpay_msg_id=msg_ids[0] if msg_ids else None,
+                )
+                await self.bridge.notify_buyer_message(
+                    chat_id=chat_key,
+                    buyer_name=buyer_name,
+                    user_text=combined_text or "[Скриншот]",
+                    ai_reply=None,
+                    persona=persona,
+                    images=downloaded_images,
+                    lot_context=lot_context,
+                )
+                return
 
             try:
                 outcome = await self.assistant.handle_buyer_message(
@@ -229,6 +324,7 @@ class FunPayBotRunner:
                     funpay_msg_ids=msg_ids,
                     lot_context=lot_context,
                     persona=persona,
+                    image_data_urls=image_data_urls or None,
                 )
             except Exception as exc:
                 logger.exception("Failed to generate AI reply for chat %s: %s", chat_key, exc)
@@ -251,6 +347,16 @@ class FunPayBotRunner:
                     outcome.recalled_global_count,
                     final_text,
                 )
+                if self.bridge:
+                    await self.bridge.notify_buyer_message(
+                        chat_id=chat_key,
+                        buyer_name=buyer_name,
+                        user_text=combined_text or "[Скриншот]",
+                        ai_reply=f"[DRY_RUN] {final_text}",
+                        persona=persona,
+                        images=downloaded_images,
+                        lot_context=lot_context,
+                    )
                 return
 
             try:
@@ -264,6 +370,16 @@ class FunPayBotRunner:
                     outcome.recalled_buyer_count,
                     outcome.recalled_global_count,
                 )
+                if self.bridge:
+                    await self.bridge.notify_buyer_message(
+                        chat_id=chat_key,
+                        buyer_name=buyer_name,
+                        user_text=combined_text or "[Скриншот]",
+                        ai_reply=final_text,
+                        persona=persona,
+                        images=downloaded_images,
+                        lot_context=lot_context,
+                    )
             except Exception as exc:
                 logger.exception("Failed to send FunPay message to chat %s: %s", chat_key, exc)
 
@@ -273,8 +389,10 @@ class FunPayBotRunner:
         if not _is_private_chat(message):
             return
 
-        if not message.text or not message.text.strip():
-            logger.debug("Skipping non-text / empty message %s in chat %s", message.id, message.chat_identifier)
+        msg_text = (message.text or "").strip()
+        msg_image = (message.image_url or "").strip()
+        if not msg_text and not msg_image:
+            logger.debug("Skipping empty message %s in chat %s", message.id, message.chat_identifier)
             return
 
         if self.assistant.store.has_funpay_message(message.id):
@@ -315,7 +433,9 @@ class FunPayBotRunner:
             if batch.timer_task and not batch.timer_task.done():
                 batch.timer_task.cancel()
 
-        batch.messages.append((message.id, message.text.strip()))
+        batch.messages.append((message.id, msg_text))
+        if msg_image:
+            batch.image_urls.append(msg_image)
         batch.timer_task = asyncio.create_task(self._flush_batch(bot, chat_key))
 
     async def run(self) -> None:
@@ -328,6 +448,8 @@ class FunPayBotRunner:
 
         bot = Bot(golden_key=self.settings.funpay_golden_key, proxy=self.settings.funpay_proxy)
         await bot.update()
+        if self.bridge:
+            self.bridge.attach_funpay_bot(bot)
         logger.info(
             "Авторизация FunPay успешна: %s (id=%s) | DRY_RUN=%s | Модель=%s",
             bot.username,
@@ -352,6 +474,7 @@ class FunPayBotRunner:
             handler_id="ai_on_new_message",
         )(self.on_new_message)
         router.on_new_purchase(handler_id="ai_on_new_purchase")(self.on_new_purchase)
+        router.on_new_sale(handler_id="ai_on_new_sale")(self.on_new_sale)
 
         dp = Dispatcher()
         dp.connect_router(router)

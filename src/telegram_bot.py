@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import html
+import io
 import logging
+import re
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatAction, ParseMode
@@ -14,8 +17,13 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from src.assistant import FunPayAIAssistant
 from src.config import Settings
+from src.image_utils import bytes_to_data_url
+
+if TYPE_CHECKING:
+    from src.bridge import FunPayTelegramBridge
 
 logger = logging.getLogger(__name__)
+_FP_CHAT_TAG_RE = re.compile(r"\[FP#([^\]]+)\]")
 
 MODE_INFO: dict[str, tuple[str, str]] = {
     "gpt": (
@@ -55,6 +63,7 @@ class _SimBatch:
     user_id: int
     username: str
     messages: list[str] = field(default_factory=list)
+    image_urls: list[str] = field(default_factory=list)
     timer_task: asyncio.Task[None] | None = None
 
 
@@ -87,9 +96,15 @@ def _split_telegram_text(text: str, limit: int = 3900) -> list[str]:
 class TelegramAssistantBot:
     """Telegram interface mirroring free AI modes and FunPay buyer simulation."""
 
-    def __init__(self, settings: Settings, assistant: FunPayAIAssistant) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        assistant: FunPayAIAssistant,
+        bridge: FunPayTelegramBridge | None = None,
+    ) -> None:
         self.settings = settings
         self.assistant = assistant
+        self.bridge = bridge
         self._sim_batches: dict[int, _SimBatch] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
 
@@ -161,10 +176,82 @@ class TelegramAssistantBot:
             "/sysprompt текст — задать свой промпт и включить режим ✍️ Свой промпт\n"
             "/memory — посмотреть умную память симулятора\n"
             "/thinking — вкл/выкл показ мыслей нейронки и памяти\n"
+            "/fp — панель управления реальным FunPay\n"
+            "/admin — привязать себя как владельца FunPay\n"
             "/status — посмотреть текущие настройки\n"
             "/reset — очистить историю диалога"
         )
         await message.answer(text, parse_mode=ParseMode.HTML)
+
+    def _build_fp_keyboard(self) -> InlineKeyboardMarkup:
+        assert self.bridge is not None
+        pause_btn = (
+            "▶️ Включить автоответы" if self.bridge.paused else "⏸ Пауза автоответов"
+        )
+        notify_btn = (
+            "🔔 Уведомления: ВКЛ" if self.bridge.notify_enabled else "🔕 Уведомления: ВЫКЛ"
+        )
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=pause_btn, callback_data="fp:toggle_pause")],
+                [InlineKeyboardButton(text=notify_btn, callback_data="fp:toggle_notify")],
+                [
+                    InlineKeyboardButton(text="🔄 Обновить лоты", callback_data="fp:sync_lots"),
+                    InlineKeyboardButton(text="🧠 Память FunPay", callback_data="fp:memories"),
+                ],
+            ]
+        )
+
+    def _format_fp_text(self) -> str:
+        assert self.bridge is not None
+        auto_status = "⏸ НА ПАУЗЕ (только уведомления)" if self.bridge.paused else "✅ ВКЛЮЧЕНЫ"
+        fp_conn = "🟢 Подключён" if self.bridge.fp_ready else "🔴 Не запущен"
+        notify_status = "🔔 ВКЛ" if self.bridge.notify_enabled else "🔕 ВЫКЛ"
+        return (
+            "🛒 <b>Управление реальным FunPay</b>\n"
+            f"Статус: {fp_conn}\n"
+            f"Автоответы ИИ: <b>{auto_status}</b>\n"
+            f"Уведомления в ТГ: <b>{notify_status}</b>\n\n"
+            "💡 <i>Чтобы ответить покупателю на FunPay вручную, просто сделайте Reply на его уведомление здесь в Telegram.</i>"
+        )
+
+    async def cmd_admin(self, message: Message, command: CommandObject) -> None:
+        if not message.from_user or not self.bridge:
+            return
+        uid = message.from_user.id
+        if self.bridge.is_admin(uid):
+            await message.answer("✅ Вы уже привязаны как владелец FunPay. Откройте /fp для управления.")
+            return
+        secret = (command.args or "").strip()
+        if not secret:
+            await message.answer(
+                f"Ваш Telegram ID: <code>{uid}</code>\n"
+                "Чтобы привязать управление FunPay прямо сейчас, введите последние 6 символов вашего <code>FUNPAY_GOLDEN_KEY</code>:\n"
+                "<code>/admin последние_символы</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if self.bridge.bind_admin(uid, secret):
+            await message.answer(
+                "✅ Права владельца FunPay выданы! Теперь вы будете получать уведомления и можете управлять ботом через /fp."
+            )
+        else:
+            await message.answer("❌ Неверный код (нужны минимум последние 4 символа вашего golden_key).")
+
+    async def cmd_fp(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        if not self.bridge:
+            await message.answer("FunPay-мост не подключён (запустите бот с FunPay, например `main.py`).")
+            return
+        if not self.bridge.is_admin(message.from_user.id):
+            await message.answer("🔒 Доступ только для владельца. Привяжитесь командой /admin.")
+            return
+        await message.answer(
+            self._format_fp_text(),
+            reply_markup=self._build_fp_keyboard(),
+            parse_mode=ParseMode.HTML,
+        )
 
     async def cmd_mode(self, message: Message) -> None:
         if not message.from_user:
@@ -363,6 +450,57 @@ class TelegramAssistantBot:
         if data == "reset:memory":
             cnt = self.assistant.store.clear_buyer_memories(f"tg_sim:{uid}")
             await callback.answer(f"Память симулятора очищена ({cnt})", show_alert=True)
+            return
+
+        if data.startswith("fp:") and self.bridge:
+            if not self.bridge.is_admin(uid):
+                await callback.answer("Только для владельца (/admin)", show_alert=True)
+                return
+            action = data.split(":", 1)[1]
+            if action == "toggle_pause":
+                self.bridge.set_paused(not self.bridge.paused)
+                await callback.message.edit_text(
+                    self._format_fp_text(),
+                    reply_markup=self._build_fp_keyboard(),
+                    parse_mode=ParseMode.HTML,
+                )
+                await callback.answer("Пауза ВКЛ" if self.bridge.paused else "Автоответы ВКЛ")
+                return
+            if action == "toggle_notify":
+                self.bridge.set_notify_enabled(not self.bridge.notify_enabled)
+                await callback.message.edit_text(
+                    self._format_fp_text(),
+                    reply_markup=self._build_fp_keyboard(),
+                    parse_mode=ParseMode.HTML,
+                )
+                await callback.answer("Уведомления обновлены")
+                return
+            if action == "sync_lots":
+                try:
+                    cnt = await self.bridge.sync_lots()
+                    await callback.answer(f"Синхронизировано лотов: {cnt}", show_alert=True)
+                except Exception as exc:
+                    await callback.answer(f"Ошибка: {exc}", show_alert=True)
+                return
+            if action == "memories":
+                buyers = [
+                    b for b in self.assistant.store.list_recent_buyers(10)
+                    if b["buyer_key"].startswith("fp_")
+                ]
+                if not buyers:
+                    await callback.answer("Память покупателей FunPay пока пуста", show_alert=True)
+                    return
+                lines = ["🧠 <b>Недавние покупатели FunPay и их память:</b>"]
+                for b in buyers[:6]:
+                    mems = self.assistant.store.list_memories(scope="buyer", buyer_key=b["buyer_key"])
+                    uname = html.escape(b["username"] or b["buyer_key"])
+                    if mems:
+                        summary = "; ".join(f"{m.fact_key}: {m.content}" for m in mems[:4])
+                        lines.append(f"\n<b>{uname}</b>: {html.escape(summary)}")
+                    else:
+                        lines.append(f"\n<b>{uname}</b>: (фактов пока нет)")
+                await callback.message.answer("\n".join(lines)[:4000], parse_mode=ParseMode.HTML)
+                await callback.answer()
 
     async def _send_reply(self, bot: Bot, chat_id: int, text: str) -> None:
         for chunk in _split_telegram_text(text):
@@ -384,12 +522,12 @@ class TelegramAssistantBot:
                 elapsed += step
 
         batch = self._sim_batches.pop(user_id, None)
-        if not batch or not batch.messages:
+        if not batch or (not batch.messages and not batch.image_urls):
             return
 
         async with self._get_lock(user_id):
-            combined = "\n".join(batch.messages).strip()
-            if not combined:
+            combined = "\n".join(m for m in batch.messages if m).strip()
+            if not combined and not batch.image_urls:
                 return
 
             state = self._get_state(user_id)
@@ -402,6 +540,7 @@ class TelegramAssistantBot:
                     user_text=combined,
                     buyer_user_id=user_id,
                     model_override=state.model,
+                    image_data_urls=batch.image_urls[:3] or None,
                 )
             except Exception as exc:
                 logger.exception("Telegram FunPay-sim error for user %s: %s", user_id, exc)
@@ -419,9 +558,17 @@ class TelegramAssistantBot:
 
             await self._send_reply(bot, batch.chat_id, "\n\n".join(parts))
 
-    async def _handle_free_mode(self, message: Message, bot: Bot, user_id: int, text: str) -> None:
+    async def _handle_free_mode(
+        self,
+        message: Message,
+        bot: Bot,
+        user_id: int,
+        text: str,
+        image_data_urls: list[str] | None = None,
+    ) -> None:
         state = self._get_state(user_id)
         chat_key = f"tg_mode:{state.mode}:{user_id}"
+        effective_text = text.strip() or "Разбери изображение/скриншот и помоги по делу."
 
         async with self._get_lock(user_id):
             await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
@@ -429,7 +576,7 @@ class TelegramAssistantBot:
                 buyer_key=chat_key,
                 chat_id=str(message.chat.id),
                 role="user",
-                text=text,
+                text=f"[Скриншот] {effective_text}" if image_data_urls else effective_text,
                 sender_name=message.from_user.first_name if message.from_user else "",
             )
             history = self.assistant.store.get_recent_messages(
@@ -441,9 +588,15 @@ class TelegramAssistantBot:
             if state.mode == "custom" and state.custom_prompt.strip():
                 sys_prompt = state.custom_prompt.strip()
 
-            messages = [{"role": "system", "content": sys_prompt}]
-            for item in history:
+            messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+            history_items = history[:-1] if (image_data_urls and history) else history
+            for item in history_items:
                 messages.append({"role": item.role, "content": item.text})
+            if image_data_urls:
+                parts: list[dict[str, Any]] = [{"type": "text", "text": effective_text}]
+                for url in image_data_urls[:3]:
+                    parts.append({"type": "image_url", "image_url": {"url": url}})
+                messages.append({"role": "user", "content": parts})
 
             model_chain = tuple(dict.fromkeys((state.model, *self.settings.model_chain)))
             try:
@@ -466,11 +619,48 @@ class TelegramAssistantBot:
                 body += f"\n\n💭 <i>Мысли: {html.escape(short_thought)}</i>"
             await self._send_reply(bot, message.chat.id, body)
 
+    async def _try_forward_admin_reply(self, message: Message) -> bool:
+        """If admin replied to a `[FP#<chat_id>]` notification, send the reply to FunPay."""
+        if not self.bridge or not message.from_user or not message.reply_to_message or not message.text:
+            return False
+        if not self.bridge.is_admin(message.from_user.id):
+            return False
+        source_text = message.reply_to_message.text or message.reply_to_message.caption or ""
+        match = _FP_CHAT_TAG_RE.search(source_text)
+        if not match:
+            return False
+
+        fp_chat_id = match.group(1)
+        try:
+            sent_text = await self.bridge.send_manual_reply(fp_chat_id, message.text)
+            await message.answer(f"✅ Отправлено в FunPay чат <code>#{html.escape(fp_chat_id)}</code>:\n{html.escape(sent_text)}", parse_mode=ParseMode.HTML)
+        except Exception as exc:
+            await message.answer(f"❌ Не удалось отправить в FunPay: {exc}")
+        return True
+
+    def _enqueue_sim(self, message: Message, bot: Bot, uid: int, text: str, image_url: str | None = None) -> None:
+        username = message.from_user.first_name or message.from_user.username or f"TG_{uid}"  # type: ignore[union-attr]
+        batch = self._sim_batches.get(uid)
+        if batch is None:
+            batch = _SimBatch(chat_id=message.chat.id, user_id=uid, username=username)
+            self._sim_batches[uid] = batch
+        elif batch.timer_task and not batch.timer_task.done():
+            batch.timer_task.cancel()
+
+        if text:
+            batch.messages.append(text)
+        if image_url:
+            batch.image_urls.append(image_url)
+        batch.timer_task = asyncio.create_task(self._flush_sim_batch(bot, uid))
+
     async def on_text_message(self, message: Message, bot: Bot) -> None:
         if not message.from_user or not message.text:
             return
         text = message.text.strip()
         if not text:
+            return
+
+        if await self._try_forward_admin_reply(message):
             return
 
         uid = message.from_user.id
@@ -479,16 +669,25 @@ class TelegramAssistantBot:
             await self._handle_free_mode(message, bot, uid, text)
             return
 
-        username = message.from_user.first_name or message.from_user.username or f"TG_{uid}"
-        batch = self._sim_batches.get(uid)
-        if batch is None:
-            batch = _SimBatch(chat_id=message.chat.id, user_id=uid, username=username)
-            self._sim_batches[uid] = batch
-        elif batch.timer_task and not batch.timer_task.done():
-            batch.timer_task.cancel()
+        self._enqueue_sim(message, bot, uid, text)
 
-        batch.messages.append(text)
-        batch.timer_task = asyncio.create_task(self._flush_sim_batch(bot, uid))
+    async def on_photo_message(self, message: Message, bot: Bot) -> None:
+        if not message.from_user or not message.photo:
+            return
+        uid = message.from_user.id
+        caption = (message.caption or "").strip()
+
+        largest = message.photo[-1]
+        buf = io.BytesIO()
+        await bot.download(largest, destination=buf)
+        data_url, _ = bytes_to_data_url(buf.getvalue(), "image/jpeg")
+
+        state = self._get_state(uid)
+        if state.mode != "funpay":
+            await self._handle_free_mode(message, bot, uid, caption, image_data_urls=[data_url])
+            return
+
+        self._enqueue_sim(message, bot, uid, caption, image_url=data_url)
 
     def build_dispatcher(self) -> Dispatcher:
         router = Router(name="tg_assistant_router")
@@ -500,7 +699,10 @@ class TelegramAssistantBot:
         router.message.register(self.cmd_status, Command("status"))
         router.message.register(self.cmd_memory, Command("memory"))
         router.message.register(self.cmd_reset, Command("reset"))
+        router.message.register(self.cmd_admin, Command("admin"))
+        router.message.register(self.cmd_fp, Command("fp"))
         router.callback_query.register(self.on_callback)
+        router.message.register(self.on_photo_message, F.photo)
         router.message.register(self.on_text_message, F.text)
 
         dp = Dispatcher()
@@ -514,10 +716,13 @@ class TelegramAssistantBot:
         dp = self.build_dispatcher()
         try:
             me = await bot.get_me()
+            await bot.delete_webhook(drop_pending_updates=False)
         except Exception as exc:
             logger.warning("Telegram бот не запущен (проверьте токен BotFather): %s", exc)
             await bot.session.close()
             return
+        if self.bridge:
+            self.bridge.attach_telegram_bot(bot)
         logger.info("Telegram бот запущен: @%s (id=%s)", me.username, me.id)
         try:
             await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())

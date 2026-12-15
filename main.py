@@ -72,6 +72,7 @@ _ensure_dependencies()
 
 from src.ai_client import AIClient
 from src.assistant import FunPayAIAssistant
+from src.bridge import FunPayTelegramBridge
 from src.config import Settings
 from src.funpay_runner import FunPayBotRunner
 from src.memory_store import MemoryStore
@@ -204,11 +205,12 @@ async def run_services(settings: Settings, *, funpay: bool, telegram: bool) -> N
     store = MemoryStore(settings.memory_db_path)
     ai = AIClient(settings)
     assistant = FunPayAIAssistant(settings, store, ai)
+    bridge = FunPayTelegramBridge(settings, store) if (funpay and telegram) else None
     tasks: list[asyncio.Task[None]] = []
     if funpay:
-        tasks.append(asyncio.create_task(FunPayBotRunner(settings, assistant).run()))
+        tasks.append(asyncio.create_task(FunPayBotRunner(settings, assistant, bridge=bridge).run()))
     if telegram:
-        tasks.append(asyncio.create_task(TelegramAssistantBot(settings, assistant).run()))
+        tasks.append(asyncio.create_task(TelegramAssistantBot(settings, assistant, bridge=bridge).run()))
     try:
         await asyncio.gather(*tasks)
     finally:

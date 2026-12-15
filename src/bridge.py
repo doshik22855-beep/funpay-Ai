@@ -1,0 +1,176 @@
+"""Bridge connecting FunPayBotRunner and TelegramAssistantBot for live control."""
+
+from __future__ import annotations
+
+import html
+import logging
+from typing import TYPE_CHECKING
+
+from aiogram.enums import ParseMode
+from aiogram.types import BufferedInputFile
+
+from src.config import Settings
+from src.memory_store import MemoryStore
+from src.shop_sync import sync_profile_lots
+from src.text_sanitizer import sanitize_for_funpay
+
+if TYPE_CHECKING:
+    from aiogram import Bot as TgBot
+    from funpaybotengine import Bot as FpBot
+
+logger = logging.getLogger(__name__)
+
+
+class FunPayTelegramBridge:
+    """Shared coordinator for Telegram notifications, remote replies, and pause state."""
+
+    def __init__(self, settings: Settings, store: MemoryStore) -> None:
+        self.settings = settings
+        self.store = store
+        self._fp_bot: FpBot | None = None
+        self._tg_bot: TgBot | None = None
+
+    def attach_funpay_bot(self, fp_bot: FpBot) -> None:
+        self._fp_bot = fp_bot
+
+    def attach_telegram_bot(self, tg_bot: TgBot) -> None:
+        self._tg_bot = tg_bot
+
+    @property
+    def fp_ready(self) -> bool:
+        return self._fp_bot is not None
+
+    @property
+    def admin_id(self) -> int | None:
+        if self.settings.telegram_admin_id is not None:
+            return self.settings.telegram_admin_id
+        raw = self.store.get_setting("tg_admin_id", "")
+        return int(raw) if raw.isdigit() else None
+
+    def is_admin(self, user_id: int) -> bool:
+        adm = self.admin_id
+        return adm is not None and adm == user_id
+
+    def bind_admin(self, user_id: int, secret: str) -> bool:
+        """Bind Telegram user as admin using trailing >=4 chars of FUNPAY_GOLDEN_KEY."""
+        if self.settings.telegram_admin_id is not None:
+            return user_id == self.settings.telegram_admin_id
+        token = self.settings.funpay_golden_key.strip()
+        cleaned = secret.strip()
+        if len(cleaned) >= 4 and token and token.endswith(cleaned):
+            self.store.set_setting("tg_admin_id", str(user_id))
+            return True
+        return False
+
+    @property
+    def paused(self) -> bool:
+        return self.store.get_setting("fp_paused", "0") == "1"
+
+    def set_paused(self, paused: bool) -> None:
+        self.store.set_setting("fp_paused", "1" if paused else "0")
+
+    @property
+    def notify_enabled(self) -> bool:
+        return self.store.get_setting("fp_notify", "1") == "1"
+
+    def set_notify_enabled(self, enabled: bool) -> None:
+        self.store.set_setting("fp_notify", "1" if enabled else "0")
+
+    async def notify_buyer_message(
+        self,
+        *,
+        chat_id: str,
+        buyer_name: str,
+        user_text: str,
+        ai_reply: str | None,
+        persona: str = "seller",
+        images: list[tuple[bytes, str]] | None = None,
+        lot_context: str | None = None,
+    ) -> None:
+        if not self._tg_bot or not self.admin_id or not self.notify_enabled:
+            return
+
+        mode_tag = "🥊 Спарринг" if persona == "sparring" else "💬 FunPay"
+        lines = [
+            f"<b>{mode_tag}</b> · <b>{html.escape(buyer_name)}</b> <code>[FP#{html.escape(chat_id)}]</code>",
+        ]
+        if lot_context:
+            lines.append(f"📦 <i>{html.escape(lot_context)}</i>")
+        if user_text:
+            lines.append(f"👤: {html.escape(user_text[:1000])}")
+        if ai_reply:
+            lines.append(f"🤖: {html.escape(ai_reply[:1500])}")
+        elif self.paused:
+            lines.append("⏸ <i>Автоответ на паузе — сделайте Reply, чтобы ответить вручную.</i>")
+        lines.append("<i>↳ Ответьте (Reply) на это сообщение, чтобы написать покупателю на FunPay.</i>")
+
+        caption = "\n".join(lines)
+        try:
+            if images:
+                img_bytes, ext = images[0]
+                photo = BufferedInputFile(img_bytes, filename=f"screenshot.{ext}")
+                if len(caption) <= 1000:
+                    await self._tg_bot.send_photo(
+                        chat_id=self.admin_id,
+                        photo=photo,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                    )
+                else:
+                    await self._tg_bot.send_photo(chat_id=self.admin_id, photo=photo)
+                    await self._tg_bot.send_message(
+                        chat_id=self.admin_id,
+                        text=caption[:4000],
+                        parse_mode=ParseMode.HTML,
+                    )
+            else:
+                await self._tg_bot.send_message(
+                    chat_id=self.admin_id,
+                    text=caption[:4000],
+                    parse_mode=ParseMode.HTML,
+                )
+        except Exception as exc:
+            logger.warning("Failed to send TG notification: %s", exc)
+
+    async def notify_new_sale(
+        self,
+        *,
+        order_id: str,
+        buyer_name: str,
+        title: str,
+        total_text: str,
+    ) -> None:
+        if not self._tg_bot or not self.admin_id or not self.notify_enabled:
+            return
+        text = (
+            f"💰 <b>Новый заказ на FunPay!</b>\n"
+            f"Заказ: <code>#{html.escape(order_id)}</code>\n"
+            f"Покупатель: <b>{html.escape(buyer_name)}</b>\n"
+            f"Лот: {html.escape(title)}\n"
+            f"Сумма: <b>{html.escape(total_text)}</b>"
+        )
+        try:
+            await self._tg_bot.send_message(
+                chat_id=self.admin_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as exc:
+            logger.warning("Failed to send TG sale notification: %s", exc)
+
+    async def send_manual_reply(self, chat_id: str, text: str) -> str:
+        """Send a human reply from Telegram directly into the FunPay chat."""
+        if self._fp_bot is None:
+            raise RuntimeError("FunPay-бот сейчас не подключён.")
+        cleaned = sanitize_for_funpay(text)
+        if not cleaned:
+            raise ValueError("Пустой текст сообщения.")
+        target_chat: int | str = int(chat_id) if chat_id.isdigit() else chat_id
+        await self._fp_bot.send_message(chat_id=target_chat, text=cleaned)
+        return cleaned
+
+    async def sync_lots(self) -> int:
+        if self._fp_bot is None:
+            raise RuntimeError("FunPay-бот сейчас не подключён.")
+        catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
+        return await sync_profile_lots(self._fp_bot, catalog_path)

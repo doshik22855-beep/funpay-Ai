@@ -143,6 +143,14 @@ class MemoryStore:
                 );
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """
+            )
 
     @staticmethod
     def _row_to_memory(row: sqlite3.Row) -> MemoryRecord:
@@ -458,6 +466,40 @@ class MemoryStore:
                 """,
                 [now, *memory_ids],
             )
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        cur = self._conn.execute("SELECT value FROM app_settings WHERE key = ? LIMIT 1;", (key,))
+        row = cur.fetchone()
+        return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                """,
+                (key, value),
+            )
+
+    def list_recent_buyers(self, limit: int = 10) -> list[dict[str, str]]:
+        cur = self._conn.execute(
+            """
+            SELECT buyer_key, username, last_chat_id
+            FROM buyers
+            ORDER BY updated_at DESC
+            LIMIT ?;
+            """,
+            (limit,),
+        )
+        return [
+            {
+                "buyer_key": r["buyer_key"],
+                "username": r["username"],
+                "last_chat_id": r["last_chat_id"],
+            }
+            for r in cur.fetchall()
+        ]
 
     def close(self) -> None:
         self._conn.close()

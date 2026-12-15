@@ -104,8 +104,13 @@ class FunPayAIAssistant:
         persist_user_message: bool = True,
         model_override: str | None = None,
         persona: Literal["seller", "sparring"] = "seller",
+        image_data_urls: list[str] | None = None,
     ) -> ReplyOutcome:
-        """Process incoming buyer message(s), generate reply, and update smart memory."""
+        """Process incoming buyer message(s) with optional screenshots, generate reply, and update memory."""
+        effective_text = (user_text or "").strip()
+        if not effective_text and image_data_urls:
+            effective_text = "Покупатель прислал скриншот без текста. Разбери, что на изображении, и помоги по делу."
+
         self.store.upsert_buyer(
             buyer_key,
             username=buyer_name,
@@ -115,11 +120,14 @@ class FunPayAIAssistant:
 
         if persist_user_message:
             first_msg_id = funpay_msg_ids[0] if funpay_msg_ids else None
+            stored_text = (
+                f"[Скриншот] {effective_text}" if image_data_urls and "[Скриншот]" not in effective_text else effective_text
+            )
             self.store.add_message(
                 buyer_key=buyer_key,
                 chat_id=chat_id,
                 role="user",
-                text=user_text,
+                text=stored_text,
                 sender_name=buyer_name,
                 funpay_msg_id=first_msg_id,
             )
@@ -131,7 +139,7 @@ class FunPayAIAssistant:
 
         # Combine recent user turns with current message for better memory retrieval
         retrieval_query = " ".join(
-            [m.text for m in history[-3:] if m.role == "user"] + [user_text]
+            [m.text for m in history[-3:] if m.role == "user"] + [effective_text]
         )
         retrieved = self.memory.retrieve(
             buyer_key=buyer_key,
@@ -148,10 +156,17 @@ class FunPayAIAssistant:
         )
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        for item in history:
+        history_for_prompt = history[:-1] if (image_data_urls and history and history[-1].role == "user") else history
+        for item in history_for_prompt:
             messages.append({"role": item.role, "content": item.text})
-        if not history or history[-1].role != "user" or history[-1].text != user_text:
-            messages.append({"role": "user", "content": user_text})
+
+        if image_data_urls:
+            content_parts: list[dict[str, Any]] = [{"type": "text", "text": effective_text}]
+            for url in image_data_urls[:3]:
+                content_parts.append({"type": "image_url", "image_url": {"url": url}})
+            messages.append({"role": "user", "content": content_parts})
+        elif not history or history[-1].role != "user" or history[-1].text != effective_text:
+            messages.append({"role": "user", "content": effective_text})
 
         model_chain: tuple[str, ...] | None = None
         if model_override:
@@ -173,7 +188,7 @@ class FunPayAIAssistant:
         updates = await self.memory.extract_and_apply(
             buyer_key=buyer_key,
             recent_messages=history,
-            latest_user_text=user_text,
+            latest_user_text=effective_text,
             latest_assistant_text=reply_text,
         )
 

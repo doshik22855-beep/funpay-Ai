@@ -1,0 +1,148 @@
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+
+from src.ai_client import AIResponse
+from src.assistant import FunPayAIAssistant
+from src.bridge import FunPayTelegramBridge
+from src.config import Settings
+from src.image_utils import bytes_to_data_url
+from src.memory_store import MemoryStore
+from src.telegram_bot import TelegramAssistantBot
+
+
+class _CaptureAIClient:
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self.calls = []
+
+    async def complete(self, messages, **kwargs):
+        self.calls.append(messages)
+        return AIResponse(text=self._responses.pop(0), model="deepseek/deepseek-v4.1-flash-1214-free")
+
+
+class _FakeFpBot:
+    def __init__(self) -> None:
+        self.sent: list[tuple[int | str, str]] = []
+
+    async def send_message(self, chat_id, text=None, **kwargs):
+        self.sent.append((chat_id, text))
+        return SimpleNamespace(id=1)
+
+
+class _FakeTgMessage:
+    def __init__(self, uid: int, text: str, reply_text: str | None = None, reply_caption: str | None = None) -> None:
+        self.from_user = SimpleNamespace(id=uid, first_name="Owner", username="owner")
+        self.chat = SimpleNamespace(id=uid)
+        self.text = text
+        self.reply_to_message = (
+            SimpleNamespace(text=reply_text, caption=reply_caption)
+            if (reply_text is not None or reply_caption is not None)
+            else None
+        )
+        self.answers: list[str] = []
+
+    async def answer(self, text: str, **kwargs) -> None:
+        self.answers.append(text)
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    knowledge = tmp_path / "shop.md"
+    knowledge.write_text("Продаём скрипты и помощь.", encoding="utf-8")
+    return Settings(
+        funpay_golden_key="abcdef123456mpxsd06",
+        funpay_proxy=None,
+        dry_run=False,
+        funpay_reply_prefix="🤖 [AI-ассистент]",
+        funpay_sparring_users=("spongeyupi",),
+        telegram_bot_token="123:TEST",
+        telegram_admin_id=None,
+        telegram_sim_delay_seconds=0.0,
+        ai_base_url="https://api.tokenrouter.com/v1",
+        ai_api_key="sk-test",
+        ai_model="deepseek/deepseek-v4.1-flash-1214-free",
+        ai_fallback_models=(),
+        ai_max_tokens=1200,
+        ai_temperature=0.45,
+        ai_timeout_seconds=45.0,
+        debounce_seconds=1.0,
+        short_term_history_limit=10,
+        max_buyer_memories_in_context=5,
+        max_global_memories_in_context=5,
+        runner_interval=4.0,
+        memory_db_path=tmp_path / "mem.db",
+        shop_knowledge_path=knowledge,
+        log_level="INFO",
+    )
+
+
+def test_bytes_to_data_url_detects_png_and_jpeg():
+    url_png, ext_png = bytes_to_data_url(b"\x89PNG\r\n\x1a\n1234")
+    assert ext_png == "png"
+    assert url_png.startswith("data:image/png;base64,")
+
+    url_jpg, ext_jpg = bytes_to_data_url(b"\xff\xd8\xff\xe01234")
+    assert ext_jpg == "jpeg"
+    assert url_jpg.startswith("data:image/jpeg;base64,")
+
+
+def test_assistant_sends_multimodal_images_and_clean_memory(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+    ai = _CaptureAIClient([
+        "Вижу ошибку оплаты на скрине, попробуйте другой способ.",
+        '{"operations":[]}',
+    ])
+    assistant = FunPayAIAssistant(settings, store, ai)  # type: ignore[arg-type]
+
+    try:
+        out = asyncio.run(
+            assistant.handle_buyer_message(
+                buyer_key="fp_user:99",
+                chat_id="555",
+                buyer_name="Buyer99",
+                user_text="",
+                image_data_urls=["data:image/png;base64,AAAA"],
+            )
+        )
+        assert "ошибку оплаты" in out.reply_text
+        user_msg = ai.calls[0][-1]
+        assert isinstance(user_msg["content"], list)
+        assert user_msg["content"][1]["type"] == "image_url"
+        assert user_msg["content"][1]["image_url"]["url"] == "data:image/png;base64,AAAA"
+    finally:
+        store.close()
+
+
+def test_bridge_admin_bind_pause_and_reply_to_funpay(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+    bridge = FunPayTelegramBridge(settings, store)
+    fp_bot = _FakeFpBot()
+    bridge.attach_funpay_bot(fp_bot)  # type: ignore[arg-type]
+
+    try:
+        assert bridge.bind_admin(777, "wrong") is False
+        assert bridge.bind_admin(777, "mpxsd06") is True
+        assert bridge.is_admin(777) is True
+        assert bridge.is_admin(888) is False
+
+        bridge.set_paused(True)
+        assert bridge.paused is True
+
+        tg_bot = TelegramAssistantBot(
+            settings,
+            FunPayAIAssistant(settings, store, _CaptureAIClient([])),  # type: ignore[arg-type]
+            bridge=bridge,
+        )
+        msg = _FakeTgMessage(
+            uid=777,
+            text="Привет, я продавец, сейчас выдам!",
+            reply_caption="💬 FunPay · Artem [FP#260569409]\n👤: скинул скрин",
+        )
+        handled = asyncio.run(tg_bot._try_forward_admin_reply(msg))  # type: ignore[arg-type]
+        assert handled is True
+        assert fp_bot.sent == [(260569409, "Привет, я продавец, сейчас выдам!")]
+        assert "Отправлено в FunPay чат" in msg.answers[0]
+    finally:
+        store.close()

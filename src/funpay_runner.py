@@ -1,0 +1,372 @@
+"""FunPay event listener with message debouncing, loop protection, and AI auto-replies."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Literal
+
+from funpaybotengine import Bot, Dispatcher, Router
+from funpaybotengine.dispatching.events.builtin_events import NewMessageEvent, NewPurchaseEvent
+from funpaybotengine.dispatching.filters.message_filters import MessageTypeFilter
+from funpaybotengine.runner.config import RunnerConfig
+from funpaybotengine.types import CurrentlyViewingOfferInfo, Message
+
+from src.assistant import FunPayAIAssistant
+from src.config import Settings
+from src.shop_sync import sync_profile_lots
+from src.text_sanitizer import sanitize_for_funpay
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _PendingBatch:
+    chat_id: int | str
+    chat_name: str
+    sender_id: int | None
+    sender_username: str
+    messages: list[tuple[int, str]] = field(default_factory=list)
+    timer_task: asyncio.Task[None] | None = None
+
+
+def _is_private_chat(message: Message) -> bool:
+    """Ensure we only respond in private buyer-seller chats, never public/flood chats."""
+    if isinstance(message.chat_id, int):
+        return True
+    chat_name = str(message.chat_name or "")
+    return chat_name.startswith("users-")
+
+
+class FunPayBotRunner:
+    """Connects FunPayBotEngine events to FunPayAIAssistant."""
+
+    def __init__(self, settings: Settings, assistant: FunPayAIAssistant) -> None:
+        self.settings = settings
+        self.assistant = assistant
+        self._batches: dict[str, _PendingBatch] = {}
+        self._chat_locks: dict[str, asyncio.Lock] = {}
+        self._last_sender_by_chat: dict[str, tuple[int | None, str]] = {}
+        self._ignored_seller_ids: set[int] = set()
+        self._ignored_seller_usernames: set[str] = set()
+        self._sales_buyer_ids: set[int] = set()
+        self._sales_buyer_usernames: set[str] = set()
+        self._last_counterparties_sync: float = 0.0
+
+    def _get_lock(self, chat_key: str) -> asyncio.Lock:
+        lock = self._chat_locks.get(chat_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._chat_locks[chat_key] = lock
+        return lock
+
+    async def _resolve_sender(self, bot: Bot, message: Message) -> tuple[int | None, str]:
+        """Resolve sender even when `is_heading` is False (follow-up consecutive messages)."""
+        chat_key = str(message.chat_identifier or "")
+        if message.sender_id is not None or message.sender_username:
+            sender = (message.sender_id, message.sender_username or "")
+            self._last_sender_by_chat[chat_key] = sender
+            return sender
+
+        cached = self._last_sender_by_chat.get(chat_key)
+        if cached is not None:
+            return cached
+
+        # Fallback: fetch recent chat history backwards to identify the heading sender
+        if message.chat_id is not None:
+            try:
+                history = await bot.get_chat_history(chat_id=message.chat_id)
+                for msg in history:
+                    if msg.id <= message.id and (msg.sender_id is not None or msg.sender_username):
+                        sender = (msg.sender_id, msg.sender_username or "")
+                        self._last_sender_by_chat[chat_key] = sender
+                        return sender
+            except Exception as exc:
+                logger.debug("Could not fetch chat history for sender lookup: %s", exc)
+
+        return (None, str(message.chat_name or ""))
+
+    async def _is_from_self(self, bot: Bot, message: Message, sender_id: int | None) -> bool:
+        if await bot.storage.is_message_sent_by_bot(message.id):
+            return True
+        if sender_id is not None and bot.initialized and sender_id == bot.userid:
+            return True
+        return False
+
+    async def _fetch_lot_context(self, bot: Bot, sender_id: int | None) -> str | None:
+        if sender_id is None:
+            return None
+        try:
+            info = await bot.get_currently_viewing_offer(user_id=sender_id)
+            if isinstance(info, CurrentlyViewingOfferInfo) and info.title:
+                return f"Покупатель сейчас просматривает лот #{info.id}: {info.title}"
+        except Exception as exc:
+            logger.debug("Failed to fetch currently viewing offer for %s: %s", sender_id, exc)
+        return None
+
+    def _is_sparring_user(self, sender_id: int | None, sender_username: str) -> bool:
+        sparring = set(self.settings.funpay_sparring_users)
+        if not sparring:
+            return False
+        if sender_username and sender_username.strip().lower() in sparring:
+            return True
+        if sender_id is not None and str(sender_id) in sparring:
+            return True
+        return False
+
+    def _is_ignored_purchase_seller(self, sender_id: int | None, sender_username: str) -> bool:
+        if self._is_sparring_user(sender_id, sender_username):
+            return False
+        if sender_id is not None and sender_id in self._ignored_seller_ids:
+            return True
+        uname = sender_username.strip().lower()
+        return bool(uname and uname in self._ignored_seller_usernames)
+
+    async def _refresh_counterparties(self, bot: Bot, force: bool = False) -> None:
+        now = time.time()
+        if not force and (now - self._last_counterparties_sync) < 900:
+            return
+        try:
+            sales_ids: set[int] = set()
+            sales_names: set[str] = set()
+            sales_batch = await bot.get_sales()
+            for order in sales_batch.orders:
+                cp = getattr(order, "counterparty", None)
+                if cp is not None:
+                    if getattr(cp, "id", None) is not None:
+                        sales_ids.add(int(cp.id))
+                    if getattr(cp, "username", None):
+                        sales_names.add(str(cp.username).strip().lower())
+
+            purchase_ids: set[int] = set()
+            purchase_names: set[str] = set()
+            from_id: str | None = None
+            for _ in range(5):
+                batch = await bot.get_purchases(from_order_id=from_id)
+                for order in batch.orders:
+                    cp = getattr(order, "counterparty", None)
+                    if cp is not None:
+                        if getattr(cp, "id", None) is not None:
+                            purchase_ids.add(int(cp.id))
+                        if getattr(cp, "username", None):
+                            purchase_names.add(str(cp.username).strip().lower())
+                if not getattr(batch, "has_more", False) or not getattr(batch, "next_order_id", None):
+                    break
+                from_id = batch.next_order_id
+
+            self._sales_buyer_ids = sales_ids
+            self._sales_buyer_usernames = sales_names
+            self._ignored_seller_ids = purchase_ids - sales_ids
+            self._ignored_seller_usernames = purchase_names - sales_names
+            self._last_counterparties_sync = now
+            logger.info(
+                "Фильтр продавцов обновлён: игнорируем %d продавцов из покупок (исключения: %s)",
+                len(self._ignored_seller_usernames),
+                ", ".join(self.settings.funpay_sparring_users) or "нет",
+            )
+        except Exception as exc:
+            logger.warning("Не удалось обновить список покупок/продаж: %s", exc)
+
+    async def on_new_purchase(self, event: NewPurchaseEvent, bot: Bot) -> None:
+        """Automatically add seller from a brand new purchase to ignore list (unless sparring)."""
+        try:
+            preview = await event.get_order_preview()
+            cp = getattr(preview, "counterparty", None)
+            if cp is None:
+                return
+            cid = getattr(cp, "id", None)
+            cname = str(getattr(cp, "username", "") or "").strip().lower()
+            if self._is_sparring_user(cid, cname):
+                return
+            if cid is not None and cid not in self._sales_buyer_ids:
+                self._ignored_seller_ids.add(int(cid))
+            if cname and cname not in self._sales_buyer_usernames:
+                self._ignored_seller_usernames.add(cname)
+            logger.info("Добавлен продавец из новой покупки в игнор-лист: %s", cname or cid)
+        except Exception as exc:
+            logger.debug("Could not process NewPurchaseEvent counterparty: %s", exc)
+
+    async def _flush_batch(self, bot: Bot, chat_key: str) -> None:
+        await asyncio.sleep(self.settings.debounce_seconds)
+
+        batch = self._batches.pop(chat_key, None)
+        if not batch or not batch.messages:
+            return
+
+        async with self._get_lock(chat_key):
+            combined_text = "\n".join(text for _, text in batch.messages).strip()
+            msg_ids = [msg_id for msg_id, _ in batch.messages]
+            if not combined_text:
+                return
+
+            buyer_key = (
+                f"fp_user:{batch.sender_id}"
+                if batch.sender_id is not None
+                else f"fp_chat:{chat_key}"
+            )
+            buyer_name = batch.sender_username or f"Покупатель {batch.sender_id or chat_key}"
+            is_sparring = self._is_sparring_user(batch.sender_id, batch.sender_username)
+            persona: Literal["seller", "sparring"] = "sparring" if is_sparring else "seller"
+            lot_context = None if is_sparring else await self._fetch_lot_context(bot, batch.sender_id)
+
+            logger.info(
+                "Incoming message batch from %s (chat=%s, mode=%s): %s",
+                buyer_name,
+                chat_key,
+                persona,
+                combined_text.replace("\n", " | "),
+            )
+
+            try:
+                outcome = await self.assistant.handle_buyer_message(
+                    buyer_key=buyer_key,
+                    chat_id=chat_key,
+                    buyer_name=buyer_name,
+                    user_text=combined_text,
+                    buyer_user_id=batch.sender_id,
+                    funpay_msg_ids=msg_ids,
+                    lot_context=lot_context,
+                    persona=persona,
+                )
+            except Exception as exc:
+                logger.exception("Failed to generate AI reply for chat %s: %s", chat_key, exc)
+                return
+
+            if outcome.memory_updates:
+                logger.info("Memory updates for %s: %s", buyer_name, "; ".join(outcome.memory_updates))
+
+            final_text = outcome.reply_text
+            prefix = "" if is_sparring else self.settings.funpay_reply_prefix
+            if prefix and not final_text.startswith(prefix):
+                final_text = sanitize_for_funpay(f"{prefix}\n{final_text}")
+
+            if self.settings.dry_run:
+                logger.info(
+                    "[DRY_RUN] Would send to %s (model=%s, mem=%d+%d):\n%s",
+                    buyer_name,
+                    outcome.model_used,
+                    outcome.recalled_buyer_count,
+                    outcome.recalled_global_count,
+                    final_text,
+                )
+                return
+
+            try:
+                sent = await bot.send_message(chat_id=batch.chat_id, text=final_text)
+                if sent is not None:
+                    self._last_sender_by_chat[chat_key] = (bot.userid, bot.username or "")
+                logger.info(
+                    "Sent AI reply to %s (model=%s, mem=%d+%d)",
+                    buyer_name,
+                    outcome.model_used,
+                    outcome.recalled_buyer_count,
+                    outcome.recalled_global_count,
+                )
+            except Exception as exc:
+                logger.exception("Failed to send FunPay message to chat %s: %s", chat_key, exc)
+
+    async def on_new_message(self, event: NewMessageEvent, bot: Bot) -> None:
+        """Handle incoming FunPay non-system chat message with per-chat debouncing."""
+        message = event.message
+        if not _is_private_chat(message):
+            return
+
+        if not message.text or not message.text.strip():
+            logger.debug("Skipping non-text / empty message %s in chat %s", message.id, message.chat_identifier)
+            return
+
+        if self.assistant.store.has_funpay_message(message.id):
+            return
+
+        sender_id, sender_username = await self._resolve_sender(bot, message)
+        if await self._is_from_self(bot, message, sender_id):
+            return
+
+        await self._refresh_counterparties(bot)
+        if self._is_ignored_purchase_seller(sender_id, sender_username):
+            logger.info(
+                "Игнорируем сообщение от продавца (из ваших покупок): %s (id=%s)",
+                sender_username or message.chat_name,
+                sender_id,
+            )
+            return
+
+        chat_id = message.chat_identifier
+        if chat_id is None:
+            return
+        chat_key = str(chat_id)
+
+        batch = self._batches.get(chat_key)
+        if batch is None:
+            batch = _PendingBatch(
+                chat_id=chat_id,
+                chat_name=str(message.chat_name or ""),
+                sender_id=sender_id,
+                sender_username=sender_username,
+            )
+            self._batches[chat_key] = batch
+        else:
+            if batch.sender_id is None and sender_id is not None:
+                batch.sender_id = sender_id
+            if not batch.sender_username and sender_username:
+                batch.sender_username = sender_username
+            if batch.timer_task and not batch.timer_task.done():
+                batch.timer_task.cancel()
+
+        batch.messages.append((message.id, message.text.strip()))
+        batch.timer_task = asyncio.create_task(self._flush_batch(bot, chat_key))
+
+    async def run(self) -> None:
+        """Start FunPay bot polling loop."""
+        if not self.settings.funpay_golden_key:
+            raise ValueError(
+                "FUNPAY_GOLDEN_KEY не задан в .env. "
+                "Укажите golden_key для запуска на FunPay или используйте `python main.py --cli` для теста."
+            )
+
+        bot = Bot(golden_key=self.settings.funpay_golden_key, proxy=self.settings.funpay_proxy)
+        await bot.update()
+        logger.info(
+            "Авторизация FunPay успешна: %s (id=%s) | DRY_RUN=%s | Модель=%s",
+            bot.username,
+            bot.userid,
+            self.settings.dry_run,
+            self.settings.ai_model,
+        )
+
+        catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
+        if not catalog_path.exists():
+            try:
+                count = await sync_profile_lots(bot, catalog_path)
+                logger.info("Синхронизировано активных лотов в %s: %d", catalog_path, count)
+            except Exception as exc:
+                logger.warning("Не удалось автоматически загрузить лоты профиля: %s", exc)
+
+        await self._refresh_counterparties(bot, force=True)
+
+        router = Router(name="ai_assistant_router")
+        router.on_new_message(
+            MessageTypeFilter.NON_SYSTEM,
+            handler_id="ai_on_new_message",
+        )(self.on_new_message)
+        router.on_new_purchase(handler_id="ai_on_new_purchase")(self.on_new_purchase)
+
+        dp = Dispatcher()
+        dp.connect_router(router)
+
+        runner_cfg = RunnerConfig(
+            interval=self.settings.runner_interval,
+            discover_purchases=True,
+        )
+        try:
+            await bot.listen_events(dp, config=runner_cfg)
+        finally:
+            for batch in list(self._batches.values()):
+                if batch.timer_task and not batch.timer_task.done():
+                    batch.timer_task.cancel()
+            try:
+                await bot.session.close()
+            except Exception:
+                pass

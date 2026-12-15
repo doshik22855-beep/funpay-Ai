@@ -1,0 +1,187 @@
+"""Main FunPay AI Assistant orchestrator combining knowledge, history, and smart memory."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from src.ai_client import AIClient
+from src.config import Settings
+from src.memory_engine import SmartMemoryEngine
+from src.memory_store import MemoryStore
+from src.prompts import SELLER_SYSTEM_PROMPT, SPARRING_SYSTEM_PROMPT
+from src.text_sanitizer import sanitize_for_funpay
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReplyOutcome:
+    """Result of processing a buyer message batch."""
+
+    reply_text: str
+    model_used: str
+    memory_updates: tuple[str, ...]
+    recalled_buyer_count: int
+    recalled_global_count: int
+    reasoning: str = ""
+
+
+def _load_shop_knowledge(path: Path) -> str:
+    chunks: list[str] = []
+    for candidate in (path, path.parent / "lots_catalog.md"):
+        if not candidate.exists():
+            continue
+        try:
+            text = candidate.read_text(encoding="utf-8").strip()
+            if text:
+                chunks.append(text)
+        except Exception as exc:
+            logger.warning("Failed to read shop knowledge %s: %s", candidate, exc)
+    return "\n\n".join(chunks)[:9000]
+
+
+class FunPayAIAssistant:
+    """Coordinates buyer conversation history, smart memory, and reply generation."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        store: MemoryStore,
+        ai_client: AIClient,
+        memory_engine: SmartMemoryEngine | None = None,
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.ai = ai_client
+        self.memory = memory_engine or SmartMemoryEngine(store, ai_client)
+
+    def _build_system_prompt(
+        self,
+        *,
+        buyer_name: str,
+        memory_block: str,
+        lot_context: str | None,
+        persona: Literal["seller", "sparring"] = "seller",
+    ) -> str:
+        if persona == "sparring":
+            parts = [SPARRING_SYSTEM_PROMPT]
+            if buyer_name:
+                parts.append(f"Ник собеседника: {buyer_name}")
+            if memory_block:
+                parts.append(f"=== Что ты о нём помнишь (используй для подколов) ===\n{memory_block}")
+            return "\n\n".join(parts)
+
+        parts = [SELLER_SYSTEM_PROMPT]
+
+        knowledge = _load_shop_knowledge(self.settings.shop_knowledge_path)
+        if knowledge:
+            parts.append(f"=== База знаний магазина ===\n{knowledge}")
+
+        if buyer_name:
+            parts.append(f"Имя/ник покупателя на FunPay: {buyer_name}")
+
+        if lot_context:
+            parts.append(f"Контекст товара/заказа: {lot_context}")
+
+        if memory_block:
+            parts.append(f"=== Умная память (используй только уместно) ===\n{memory_block}")
+
+        return "\n\n".join(parts)
+
+    async def handle_buyer_message(
+        self,
+        *,
+        buyer_key: str,
+        chat_id: str,
+        buyer_name: str,
+        user_text: str,
+        buyer_user_id: int | None = None,
+        funpay_msg_ids: list[int] | None = None,
+        lot_context: str | None = None,
+        persist_user_message: bool = True,
+        model_override: str | None = None,
+        persona: Literal["seller", "sparring"] = "seller",
+    ) -> ReplyOutcome:
+        """Process incoming buyer message(s), generate reply, and update smart memory."""
+        self.store.upsert_buyer(
+            buyer_key,
+            username=buyer_name,
+            user_id=buyer_user_id,
+            chat_id=chat_id,
+        )
+
+        if persist_user_message:
+            first_msg_id = funpay_msg_ids[0] if funpay_msg_ids else None
+            self.store.add_message(
+                buyer_key=buyer_key,
+                chat_id=chat_id,
+                role="user",
+                text=user_text,
+                sender_name=buyer_name,
+                funpay_msg_id=first_msg_id,
+            )
+
+        history = self.store.get_recent_messages(
+            buyer_key,
+            limit=self.settings.short_term_history_limit,
+        )
+
+        # Combine recent user turns with current message for better memory retrieval
+        retrieval_query = " ".join(
+            [m.text for m in history[-3:] if m.role == "user"] + [user_text]
+        )
+        retrieved = self.memory.retrieve(
+            buyer_key=buyer_key,
+            query_text=retrieval_query,
+            max_buyer=self.settings.max_buyer_memories_in_context,
+            max_global=self.settings.max_global_memories_in_context,
+        )
+
+        system_prompt = self._build_system_prompt(
+            buyer_name=buyer_name,
+            memory_block=retrieved.format_for_prompt(),
+            lot_context=lot_context,
+            persona=persona,
+        )
+
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for item in history:
+            messages.append({"role": item.role, "content": item.text})
+        if not history or history[-1].role != "user" or history[-1].text != user_text:
+            messages.append({"role": "user", "content": user_text})
+
+        model_chain: tuple[str, ...] | None = None
+        if model_override:
+            model_chain = tuple(dict.fromkeys((model_override, *self.settings.model_chain)))
+
+        ai_reply = await self.ai.complete(messages, models=model_chain)
+        reply_text = sanitize_for_funpay(ai_reply.text)
+        if not reply_text:
+            reply_text = "Здравствуйте! Уточните, пожалуйста, ваш вопрос чуть подробнее — с радостью помогу."
+
+        self.store.add_message(
+            buyer_key=buyer_key,
+            chat_id=chat_id,
+            role="assistant",
+            text=reply_text,
+            sender_name="AI",
+        )
+
+        updates = await self.memory.extract_and_apply(
+            buyer_key=buyer_key,
+            recent_messages=history,
+            latest_user_text=user_text,
+            latest_assistant_text=reply_text,
+        )
+
+        return ReplyOutcome(
+            reply_text=reply_text,
+            model_used=ai_reply.model,
+            memory_updates=tuple(updates),
+            recalled_buyer_count=len(retrieved.buyer_memories),
+            recalled_global_count=len(retrieved.global_memories),
+            reasoning=ai_reply.reasoning,
+        )

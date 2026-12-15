@@ -1,0 +1,1 @@
+"""FunPay AI Assistant package."""

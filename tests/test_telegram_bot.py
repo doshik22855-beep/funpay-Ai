@@ -1,0 +1,124 @@
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+
+from src.ai_client import AIResponse
+from src.assistant import FunPayAIAssistant
+from src.config import Settings
+from src.memory_store import MemoryStore
+from src.telegram_bot import TelegramAssistantBot
+
+
+class _FakeAIClient:
+    def __init__(self, responses: list[tuple[str, str]]) -> None:
+        self._responses = list(responses)
+        self.calls = []
+
+    async def complete(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
+        text, reasoning = self._responses.pop(0)
+        return AIResponse(
+            text=text,
+            model="deepseek/deepseek-v4.1-flash-1214-free",
+            reasoning=reasoning,
+        )
+
+
+class _FakeTgBot:
+    def __init__(self) -> None:
+        self.sent: list[tuple[int, str]] = []
+        self.actions: list[tuple[int, str]] = []
+
+    async def send_chat_action(self, chat_id: int, action) -> None:
+        self.actions.append((chat_id, str(action)))
+
+    async def send_message(self, chat_id: int, text: str, **kwargs) -> None:
+        self.sent.append((chat_id, text))
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    knowledge = tmp_path / "shop.md"
+    knowledge.write_text("Продаём скрипты и ботов под заказ.", encoding="utf-8")
+    return Settings(
+        funpay_golden_key="",
+        funpay_proxy=None,
+        dry_run=True,
+        funpay_reply_prefix="🤖 [AI-ассистент]",
+        funpay_sparring_users=("spongeyupi",),
+        telegram_bot_token="123:TEST",
+        telegram_admin_id=None,
+        telegram_sim_delay_seconds=0.0,
+        ai_base_url="https://api.tokenrouter.com/v1",
+        ai_api_key="sk-test",
+        ai_model="deepseek/deepseek-v4.1-flash-1214-free",
+        ai_fallback_models=("z-ai/glm-5.3-flash-free",),
+        ai_max_tokens=1200,
+        ai_temperature=0.45,
+        ai_timeout_seconds=45.0,
+        debounce_seconds=0.1,
+        short_term_history_limit=10,
+        max_buyer_memories_in_context=5,
+        max_global_memories_in_context=5,
+        runner_interval=4.0,
+        memory_db_path=tmp_path / "mem.db",
+        shop_knowledge_path=knowledge,
+        log_level="INFO",
+    )
+
+
+def test_tg_state_persistence_and_keyboards(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+    try:
+        st = store.get_tg_state(42, default_model=settings.ai_model, default_sim_delay=10.0)
+        assert st.mode == "gpt"
+        assert st.model == settings.ai_model
+        assert st.sim_delay_seconds == 10.0
+
+        st2 = store.upsert_tg_state(42, mode="funpay", sim_delay_seconds=2.0, show_thinking=False)
+        assert st2.mode == "funpay"
+        assert st2.sim_delay_seconds == 2.0
+        assert st2.show_thinking is False
+
+        tg_bot = TelegramAssistantBot(settings, FunPayAIAssistant(settings, store, _FakeAIClient([])))  # type: ignore[arg-type]
+        kb = tg_bot._build_mode_keyboard(st2.mode, st2.sim_delay_seconds, st2.show_thinking)
+        flat_texts = [btn.text for row in kb.inline_keyboard for btn in row]
+        assert any("FunPay-симулятор" in t and "✅" in t for t in flat_texts)
+        assert any("Задержка FP: 2с" in t for t in flat_texts)
+    finally:
+        store.close()
+
+
+def test_tg_funpay_simulator_end_to_end_single_loop(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+    ai = _FakeAIClient([
+        ("Привет! Расскажи задачу по Telegram-боту — оценю сроки.", "Думаю про договорную цену."),
+        ('{"operations":[{"action":"add","scope":"buyer","target_id":null,"fact_key":"task","content":"Интересует Telegram-бот","tags":["telegram"],"importance":4}]}', ""),
+    ])
+    assistant = FunPayAIAssistant(settings, store, ai)  # type: ignore[arg-type]
+    tg_bot = TelegramAssistantBot(settings, assistant)
+    fake_bot = _FakeTgBot()
+
+    async def _run():
+        store.upsert_tg_state(1001, mode="funpay", sim_delay_seconds=0.0, show_thinking=True)
+        msg = SimpleNamespace(
+            from_user=SimpleNamespace(id=1001, first_name="SinisterPSL", username="sinister"),
+            chat=SimpleNamespace(id=1001),
+            text="привет, нужен бот в тг",
+        )
+        await tg_bot.on_text_message(msg, fake_bot)  # type: ignore[arg-type]
+        batch = tg_bot._sim_batches.get(1001)
+        if batch and batch.timer_task:
+            await batch.timer_task
+
+    try:
+        asyncio.run(_run())
+        assert len(fake_bot.sent) == 1
+        sent_text = fake_bot.sent[0][1]
+        assert "[AI-ассистент]" in sent_text
+        assert "Мысли:" in sent_text
+        assert "Память обновилась:" in sent_text
+        assert len(store.list_memories(scope="buyer", buyer_key="tg_sim:1001")) == 1
+    finally:
+        store.close()

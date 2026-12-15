@@ -1,0 +1,528 @@
+"""Telegram bot with multi-mode AI chat and FunPay buyer simulator."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+from dataclasses import dataclass, field
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.enums import ChatAction, ParseMode
+from aiogram.filters import Command, CommandObject
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from src.assistant import FunPayAIAssistant
+from src.config import Settings
+
+logger = logging.getLogger(__name__)
+
+MODE_INFO: dict[str, tuple[str, str]] = {
+    "gpt": (
+        "💬 Свободный GPT",
+        "Ты умный, универсальный и понятный ИИ-ассистент. Отвечай точно, по делу и на языке пользователя.",
+    ),
+    "coder": (
+        "💻 Кодер / Dev",
+        "Ты опытный Python/JS/DevOps разработчик. Пиши чистый, рабочий код, сразу указывай важные нюансы и не лей воду.",
+    ),
+    "bro": (
+        "😎 Бро / Дружеский",
+        "Ты дружелюбный собеседник и «свой бро». Общайся на «ты», живо, с лёгким юмором, но без кринжа и по сути вопроса.",
+    ),
+    "custom": (
+        "✍️ Свой промпт",
+        "Ты полезный ИИ-ассистент. Следуй пользовательскому системному промпту.",
+    ),
+    "funpay": (
+        "🛒 FunPay-симулятор",
+        "",
+    ),
+}
+
+MODEL_LABELS: dict[str, str] = {
+    "deepseek/deepseek-v4.1-flash-1214-free": "⚡ DeepSeek v4.1 Flash (1214-free)",
+    "z-ai/glm-5.3-flash-free": "✨ GLM 5.3 Flash (free)",
+    "deepseek/deepseek-v4.1-flash-1017-free": "🧠 DeepSeek v4.1 Flash (1017-free)",
+}
+
+DELAY_PRESETS = (10.0, 2.0, 0.0)
+
+
+@dataclass
+class _SimBatch:
+    chat_id: int
+    user_id: int
+    username: str
+    messages: list[str] = field(default_factory=list)
+    timer_task: asyncio.Task[None] | None = None
+
+
+def _mode_label(mode: str) -> str:
+    return MODE_INFO.get(mode, (mode, ""))[0]
+
+
+def _model_label(model_id: str) -> str:
+    return MODEL_LABELS.get(model_id, model_id)
+
+
+def _split_telegram_text(text: str, limit: int = 3900) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        cut = rest.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = rest.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    if rest:
+        chunks.append(rest)
+    return chunks
+
+
+class TelegramAssistantBot:
+    """Telegram interface mirroring free AI modes and FunPay buyer simulation."""
+
+    def __init__(self, settings: Settings, assistant: FunPayAIAssistant) -> None:
+        self.settings = settings
+        self.assistant = assistant
+        self._sim_batches: dict[int, _SimBatch] = {}
+        self._user_locks: dict[int, asyncio.Lock] = {}
+
+    def _get_lock(self, user_id: int) -> asyncio.Lock:
+        lock = self._user_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._user_locks[user_id] = lock
+        return lock
+
+    def _get_state(self, user_id: int):
+        return self.assistant.store.get_tg_state(
+            user_id,
+            default_model=self.settings.ai_model,
+            default_sim_delay=self.settings.telegram_sim_delay_seconds,
+        )
+
+    def _build_mode_keyboard(self, current_mode: str, sim_delay: float, show_thinking: bool) -> InlineKeyboardMarkup:
+        rows: list[list[InlineKeyboardButton]] = []
+        for key in ("gpt", "coder", "bro", "custom", "funpay"):
+            label = _mode_label(key)
+            prefix = "✅ " if key == current_mode else ""
+            rows.append([InlineKeyboardButton(text=f"{prefix}{label}", callback_data=f"mode:{key}")])
+
+        think_label = "🧠 Мысли + память: ВКЛ" if show_thinking else "🧠 Мысли + память: ВЫКЛ"
+        rows.append([
+            InlineKeyboardButton(text=f"⏱ Задержка FP: {int(sim_delay)}с", callback_data="toggle:delay"),
+            InlineKeyboardButton(text=think_label, callback_data="toggle:thinking"),
+        ])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _build_model_keyboard(self, current_model: str) -> InlineKeyboardMarkup:
+        rows: list[list[InlineKeyboardButton]] = []
+        for model_id in self.settings.model_chain:
+            prefix = "✅ " if model_id == current_model else ""
+            rows.append([
+                InlineKeyboardButton(
+                    text=f"{prefix}{_model_label(model_id)}",
+                    callback_data=f"model:{model_id}",
+                )
+            ])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _format_mode_text(self, user_id: int) -> str:
+        state = self._get_state(user_id)
+        desc = (
+            f"Режим покупателя FunPay: {int(state.sim_delay_seconds)}с задержка, префикс, лоты, память и правила магазина."
+            if state.mode == "funpay"
+            else "Выбери режим ниже (в свободных режимах бот отвечает сразу без FunPay-задержки):"
+        )
+        return (
+            f"🎭 <b>Текущий режим:</b> {html.escape(_mode_label(state.mode))}\n"
+            f"{html.escape(desc)}\n\n"
+            "Выбери режим или настрой симулятор ниже:"
+        )
+
+    async def cmd_start(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        state = self._get_state(message.from_user.id)
+        name = html.escape(message.from_user.first_name or message.from_user.username or "друг")
+        text = (
+            f"Привет, <b>{name}</b>! Бот на связи.\n"
+            f"🎭 <b>Режим:</b> {html.escape(_mode_label(state.mode))}\n"
+            f"🧠 <b>Модель:</b> {html.escape(_model_label(state.model))}\n\n"
+            "<b>Основные команды:</b>\n"
+            "/mode — выбрать режим общения (Свободный GPT, Кодер, Бро, Свой промпт, FunPay)\n"
+            "/model — сменить модель нейросети\n"
+            "/sysprompt текст — задать свой промпт и включить режим ✍️ Свой промпт\n"
+            "/memory — посмотреть умную память симулятора\n"
+            "/thinking — вкл/выкл показ мыслей нейронки и памяти\n"
+            "/status — посмотреть текущие настройки\n"
+            "/reset — очистить историю диалога"
+        )
+        await message.answer(text, parse_mode=ParseMode.HTML)
+
+    async def cmd_mode(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        state = self._get_state(message.from_user.id)
+        await message.answer(
+            self._format_mode_text(message.from_user.id),
+            reply_markup=self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_model(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        state = self._get_state(message.from_user.id)
+        await message.answer(
+            f"🧠 <b>Текущая модель:</b> {html.escape(_model_label(state.model))}\n\nВыбери модель:",
+            reply_markup=self._build_model_keyboard(state.model),
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_sysprompt(self, message: Message, command: CommandObject) -> None:
+        if not message.from_user:
+            return
+        prompt_text = (command.args or "").strip()
+        if not prompt_text:
+            await message.answer("Использование: <code>/sysprompt Ты строгий технарь...</code>", parse_mode=ParseMode.HTML)
+            return
+        self.assistant.store.upsert_tg_state(
+            message.from_user.id,
+            mode="custom",
+            custom_prompt=prompt_text,
+            default_model=self.settings.ai_model,
+            default_sim_delay=self.settings.telegram_sim_delay_seconds,
+        )
+        await message.answer(
+            f"✅ Промпт сохранён, включён режим <b>✍️ Свой промпт</b>.\n\n<code>{html.escape(prompt_text[:500])}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_thinking(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        state = self._get_state(message.from_user.id)
+        updated = self.assistant.store.upsert_tg_state(
+            message.from_user.id,
+            show_thinking=not state.show_thinking,
+            default_model=self.settings.ai_model,
+            default_sim_delay=self.settings.telegram_sim_delay_seconds,
+        )
+        status = "включён ✅" if updated.show_thinking else "выключен ❌"
+        await message.answer(f"🧠 Показ мыслей и обновлений памяти теперь <b>{status}</b>.", parse_mode=ParseMode.HTML)
+
+    async def cmd_status(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        state = self._get_state(message.from_user.id)
+        buyer_key = f"tg_sim:{message.from_user.id}"
+        buyer_mems = self.assistant.store.list_memories(scope="buyer", buyer_key=buyer_key)
+        global_mems = self.assistant.store.list_memories(scope="global")
+        custom_preview = state.custom_prompt[:120] + ("..." if len(state.custom_prompt) > 120 else "")
+        text = (
+            "⚙️ <b>Текущие настройки</b>\n"
+            f"🎭 <b>Режим:</b> {html.escape(_mode_label(state.mode))}\n"
+            f"🧠 <b>Модель:</b> {html.escape(_model_label(state.model))}\n"
+            f"⏱ <b>Задержка FunPay-симулятора:</b> {int(state.sim_delay_seconds)}с\n"
+            f"💭 <b>Показ мыслей и памяти:</b> {'ВКЛ' if state.show_thinking else 'ВЫКЛ'}\n"
+            f"🗂 <b>Память симулятора:</b> {len(buyer_mems)} личных фактов | {len(global_mems)} общих фишек\n"
+            f"✍️ <b>Свой промпт:</b> {html.escape(custom_preview or 'не задан')}"
+        )
+        await message.answer(text, parse_mode=ParseMode.HTML)
+
+    async def cmd_memory(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        buyer_key = f"tg_sim:{message.from_user.id}"
+        buyer_mems = self.assistant.store.list_memories(scope="buyer", buyer_key=buyer_key)
+        global_mems = self.assistant.store.list_memories(scope="global")
+
+        lines = ["🧠 <b>Умная память FunPay-симулятора</b>", ""]
+        lines.append("<b>О вас (как о покупателе):</b>")
+        if not buyer_mems:
+            lines.append("— пока ничего не запомнено")
+        else:
+            for m in buyer_mems[:15]:
+                lines.append(f"• <code>{html.escape(m.fact_key)}</code>: {html.escape(m.content)}")
+
+        lines.append("")
+        lines.append("<b>Общие фишки магазина:</b>")
+        if not global_mems:
+            lines.append("— пока пусто")
+        else:
+            for m in global_mems[:15]:
+                lines.append(f"• <code>{html.escape(m.fact_key)}</code>: {html.escape(m.content)}")
+
+        await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+    async def cmd_reset(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        uid = message.from_user.id
+        state = self._get_state(uid)
+        chat_key = f"tg_sim:{uid}" if state.mode == "funpay" else f"tg_mode:{state.mode}:{uid}"
+        deleted = self.assistant.store.clear_chat_messages(chat_key)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🧹 Стереть также умную память симулятора", callback_data="reset:memory")]
+            ]
+        )
+        await message.answer(
+            f"🗑 История диалога очищена (удалено сообщений: {deleted}).",
+            reply_markup=kb if state.mode == "funpay" else None,
+        )
+
+    async def on_callback(self, callback: CallbackQuery) -> None:
+        if not callback.from_user or not callback.data or not callback.message:
+            return
+        uid = callback.from_user.id
+        data = callback.data
+
+        if data.startswith("mode:"):
+            new_mode = data.split(":", 1)[1]
+            if new_mode not in MODE_INFO:
+                await callback.answer("Неизвестный режим")
+                return
+            state = self.assistant.store.upsert_tg_state(
+                uid,
+                mode=new_mode,
+                default_model=self.settings.ai_model,
+                default_sim_delay=self.settings.telegram_sim_delay_seconds,
+            )
+            await callback.message.edit_text(
+                self._format_mode_text(uid),
+                reply_markup=self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
+                parse_mode=ParseMode.HTML,
+            )
+            await callback.answer(f"Режим: {_mode_label(state.mode)}")
+            return
+
+        if data == "toggle:delay":
+            state = self._get_state(uid)
+            try:
+                idx = DELAY_PRESETS.index(float(int(state.sim_delay_seconds)))
+                next_delay = DELAY_PRESETS[(idx + 1) % len(DELAY_PRESETS)]
+            except ValueError:
+                next_delay = DELAY_PRESETS[0]
+            state = self.assistant.store.upsert_tg_state(
+                uid,
+                sim_delay_seconds=next_delay,
+                default_model=self.settings.ai_model,
+                default_sim_delay=self.settings.telegram_sim_delay_seconds,
+            )
+            await callback.message.edit_text(
+                self._format_mode_text(uid),
+                reply_markup=self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
+                parse_mode=ParseMode.HTML,
+            )
+            await callback.answer(f"Задержка: {int(state.sim_delay_seconds)}с")
+            return
+
+        if data == "toggle:thinking":
+            state = self._get_state(uid)
+            state = self.assistant.store.upsert_tg_state(
+                uid,
+                show_thinking=not state.show_thinking,
+                default_model=self.settings.ai_model,
+                default_sim_delay=self.settings.telegram_sim_delay_seconds,
+            )
+            await callback.message.edit_text(
+                self._format_mode_text(uid),
+                reply_markup=self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
+                parse_mode=ParseMode.HTML,
+            )
+            await callback.answer("Мысли ВКЛ" if state.show_thinking else "Мысли ВЫКЛ")
+            return
+
+        if data.startswith("model:"):
+            new_model = data.split(":", 1)[1]
+            if new_model not in self.settings.model_chain:
+                await callback.answer("Модель недоступна")
+                return
+            state = self.assistant.store.upsert_tg_state(
+                uid,
+                model=new_model,
+                default_model=self.settings.ai_model,
+                default_sim_delay=self.settings.telegram_sim_delay_seconds,
+            )
+            await callback.message.edit_text(
+                f"🧠 <b>Текущая модель:</b> {html.escape(_model_label(state.model))}\n\nВыбери модель:",
+                reply_markup=self._build_model_keyboard(state.model),
+                parse_mode=ParseMode.HTML,
+            )
+            await callback.answer(f"Выбрана: {_model_label(state.model)}")
+            return
+
+        if data == "reset:memory":
+            cnt = self.assistant.store.clear_buyer_memories(f"tg_sim:{uid}")
+            await callback.answer(f"Память симулятора очищена ({cnt})", show_alert=True)
+
+    async def _send_reply(self, bot: Bot, chat_id: int, text: str) -> None:
+        for chunk in _split_telegram_text(text):
+            await bot.send_message(chat_id=chat_id, text=chunk, parse_mode=ParseMode.HTML)
+
+    async def _flush_sim_batch(self, bot: Bot, user_id: int) -> None:
+        state = self._get_state(user_id)
+        delay = state.sim_delay_seconds
+        if delay > 0:
+            # Show typing indicator periodically while simulating FunPay delay
+            elapsed = 0.0
+            while elapsed < delay:
+                try:
+                    await bot.send_chat_action(chat_id=self._sim_batches[user_id].chat_id, action=ChatAction.TYPING)
+                except Exception:
+                    pass
+                step = min(4.0, delay - elapsed)
+                await asyncio.sleep(step)
+                elapsed += step
+
+        batch = self._sim_batches.pop(user_id, None)
+        if not batch or not batch.messages:
+            return
+
+        async with self._get_lock(user_id):
+            combined = "\n".join(batch.messages).strip()
+            if not combined:
+                return
+
+            state = self._get_state(user_id)
+            try:
+                await bot.send_chat_action(chat_id=batch.chat_id, action=ChatAction.TYPING)
+                outcome = await self.assistant.handle_buyer_message(
+                    buyer_key=f"tg_sim:{user_id}",
+                    chat_id=str(batch.chat_id),
+                    buyer_name=batch.username,
+                    user_text=combined,
+                    buyer_user_id=user_id,
+                    model_override=state.model,
+                )
+            except Exception as exc:
+                logger.exception("Telegram FunPay-sim error for user %s: %s", user_id, exc)
+                await bot.send_message(batch.chat_id, f"⚠️ Ошибка модели: {exc}")
+                return
+
+            parts = [f"🤖 <b>[AI-ассистент]</b>\n{html.escape(outcome.reply_text)}"]
+            if state.show_thinking:
+                if outcome.reasoning:
+                    short_thought = outcome.reasoning[:450] + ("..." if len(outcome.reasoning) > 450 else "")
+                    parts.append(f"💭 <i>Мысли: {html.escape(short_thought)}</i>")
+                if outcome.memory_updates:
+                    mem_txt = "\n".join(f"• {html.escape(u)}" for u in outcome.memory_updates)
+                    parts.append(f"🧠 <b>Память обновилась:</b>\n{mem_txt}")
+
+            await self._send_reply(bot, batch.chat_id, "\n\n".join(parts))
+
+    async def _handle_free_mode(self, message: Message, bot: Bot, user_id: int, text: str) -> None:
+        state = self._get_state(user_id)
+        chat_key = f"tg_mode:{state.mode}:{user_id}"
+
+        async with self._get_lock(user_id):
+            await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+            self.assistant.store.add_message(
+                buyer_key=chat_key,
+                chat_id=str(message.chat.id),
+                role="user",
+                text=text,
+                sender_name=message.from_user.first_name if message.from_user else "",
+            )
+            history = self.assistant.store.get_recent_messages(
+                chat_key,
+                limit=self.settings.short_term_history_limit,
+            )
+
+            sys_prompt = MODE_INFO.get(state.mode, MODE_INFO["gpt"])[1]
+            if state.mode == "custom" and state.custom_prompt.strip():
+                sys_prompt = state.custom_prompt.strip()
+
+            messages = [{"role": "system", "content": sys_prompt}]
+            for item in history:
+                messages.append({"role": item.role, "content": item.text})
+
+            model_chain = tuple(dict.fromkeys((state.model, *self.settings.model_chain)))
+            try:
+                resp = await self.assistant.ai.complete(messages, models=model_chain)
+            except Exception as exc:
+                await message.answer(f"⚠️ Ошибка нейросети: {exc}")
+                return
+
+            self.assistant.store.add_message(
+                buyer_key=chat_key,
+                chat_id=str(message.chat.id),
+                role="assistant",
+                text=resp.text,
+                sender_name="AI",
+            )
+
+            body = html.escape(resp.text)
+            if state.show_thinking and resp.reasoning:
+                short_thought = resp.reasoning[:450] + ("..." if len(resp.reasoning) > 450 else "")
+                body += f"\n\n💭 <i>Мысли: {html.escape(short_thought)}</i>"
+            await self._send_reply(bot, message.chat.id, body)
+
+    async def on_text_message(self, message: Message, bot: Bot) -> None:
+        if not message.from_user or not message.text:
+            return
+        text = message.text.strip()
+        if not text:
+            return
+
+        uid = message.from_user.id
+        state = self._get_state(uid)
+        if state.mode != "funpay":
+            await self._handle_free_mode(message, bot, uid, text)
+            return
+
+        username = message.from_user.first_name or message.from_user.username or f"TG_{uid}"
+        batch = self._sim_batches.get(uid)
+        if batch is None:
+            batch = _SimBatch(chat_id=message.chat.id, user_id=uid, username=username)
+            self._sim_batches[uid] = batch
+        elif batch.timer_task and not batch.timer_task.done():
+            batch.timer_task.cancel()
+
+        batch.messages.append(text)
+        batch.timer_task = asyncio.create_task(self._flush_sim_batch(bot, uid))
+
+    def build_dispatcher(self) -> Dispatcher:
+        router = Router(name="tg_assistant_router")
+        router.message.register(self.cmd_start, Command("start"))
+        router.message.register(self.cmd_mode, Command("mode"))
+        router.message.register(self.cmd_model, Command("model"))
+        router.message.register(self.cmd_sysprompt, Command("sysprompt"))
+        router.message.register(self.cmd_thinking, Command("thinking"))
+        router.message.register(self.cmd_status, Command("status"))
+        router.message.register(self.cmd_memory, Command("memory"))
+        router.message.register(self.cmd_reset, Command("reset"))
+        router.callback_query.register(self.on_callback)
+        router.message.register(self.on_text_message, F.text)
+
+        dp = Dispatcher()
+        dp.include_router(router)
+        return dp
+
+    async def run(self) -> None:
+        if not self.settings.telegram_bot_token:
+            raise ValueError("TELEGRAM_BOT_TOKEN не задан в .env")
+        bot = Bot(token=self.settings.telegram_bot_token)
+        dp = self.build_dispatcher()
+        try:
+            me = await bot.get_me()
+        except Exception as exc:
+            logger.warning("Telegram бот не запущен (проверьте токен BotFather): %s", exc)
+            await bot.session.close()
+            return
+        logger.info("Telegram бот запущен: @%s (id=%s)", me.username, me.id)
+        try:
+            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        finally:
+            for batch in list(self._sim_batches.values()):
+                if batch.timer_task and not batch.timer_task.done():
+                    batch.timer_task.cancel()
+            await bot.session.close()

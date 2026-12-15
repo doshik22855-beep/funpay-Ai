@@ -20,12 +20,52 @@ def _ensure_dependencies() -> None:
     req_file = Path(__file__).resolve().parent / "requirements.txt"
     if not req_file.exists():
         return
+
+    import shutil
+    import site
+
     print(f"[bootstrap] Installing missing dependencies ({', '.join(missing)})...", flush=True)
-    cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-r", str(req_file)]
-    try:
-        subprocess.check_call(cmd)
-    except subprocess.CalledProcessError:
-        subprocess.check_call([*cmd, "--user"])
+
+    # 1. Try uv if preinstalled in container (common for /opt/venv images)
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        try:
+            subprocess.check_call([uv_bin, "pip", "install", "--python", sys.executable, "-r", str(req_file)])
+            return
+        except subprocess.CalledProcessError as exc:
+            print(f"[bootstrap] uv install failed: {exc}", flush=True)
+
+    # 2. Bootstrap pip inside venv via stdlib ensurepip if pip is missing
+    if importlib.util.find_spec("pip") is None:
+        try:
+            subprocess.check_call([sys.executable, "-m", "ensurepip", "--default-pip"])
+        except subprocess.CalledProcessError as exc:
+            print(f"[bootstrap] ensurepip failed: {exc}", flush=True)
+
+    if importlib.util.find_spec("pip") is not None:
+        cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-r", str(req_file)]
+        try:
+            subprocess.check_call(cmd)
+            return
+        except subprocess.CalledProcessError:
+            subprocess.check_call([*cmd, "--user"])
+            return
+
+    # 3. Fallback: use system pip/python3 into current venv site-packages
+    target_dir = site.getsitepackages()[0]
+    for candidate in (
+        [shutil.which("pip3") or "", "install", "--no-cache-dir", "--target", target_dir, "-r", str(req_file)],
+        [shutil.which("pip") or "", "install", "--no-cache-dir", "--target", target_dir, "-r", str(req_file)],
+        ["/usr/local/bin/python", "-m", "pip", "install", "--no-cache-dir", "--target", target_dir, "-r", str(req_file)],
+    ):
+        if candidate[0] and Path(candidate[0]).exists():
+            try:
+                subprocess.check_call(candidate)
+                return
+            except subprocess.CalledProcessError as exc:
+                print(f"[bootstrap] fallback pip failed: {exc}", flush=True)
+
+    raise RuntimeError("Could not install requirements automatically inside container")
 
 
 _ensure_dependencies()

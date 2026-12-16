@@ -20,9 +20,16 @@ from src.shop_sync import (
     LOTS_CATALOG_SETTING_KEY,
     LOTS_COUNT_SETTING_KEY,
     LOTS_LAST_WATCH_SETTING_KEY,
+    OfferStockInfo,
+    append_offer_secrets,
+    find_low_stock_offers,
     format_raise_schedule_lines,
+    get_offer_stock_info,
+    load_lots_index,
     raise_profile_categories,
     sync_and_watch_lots,
+    toggle_offer_active,
+    toggle_offer_auto_delivery,
 )
 from src.text_sanitizer import sanitize_for_funpay
 
@@ -412,6 +419,123 @@ class FunPayTelegramBridge:
         if self._fp_bot is None:
             raise RuntimeError("FunPay-бот сейчас не подключён.")
         return await raise_profile_categories(self._fp_bot, self.store, due_only=due_only)
+
+    def get_lots_index(self) -> list[dict]:
+        return load_lots_index(self.store)
+
+    def find_offer_by_title(self, title: str, sub_id: int | None = None) -> dict | None:
+        clean = " ".join((title or "").lower().split())
+        if not clean:
+            return None
+        lots = self.get_lots_index()
+        for item in lots:
+            if sub_id is not None and int(item.get("sub_id", 0)) != int(sub_id):
+                continue
+            cand = " ".join(str(item.get("title") or "").lower().split())
+            if cand and (cand == clean or cand in clean or clean in cand):
+                return item
+        if sub_id is not None:
+            for item in lots:
+                cand = " ".join(str(item.get("title") or "").lower().split())
+                if cand and (cand == clean or cand in clean or clean in cand):
+                    return item
+        return None
+
+    def _load_post_messages(self) -> dict[str, str]:
+        raw = self.store.get_setting("fp_lot_post_messages", "")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items() if str(v).strip()}
+        except Exception:
+            pass
+        return {}
+
+    def get_lot_post_message(self, offer_id: int) -> str:
+        return self._load_post_messages().get(str(offer_id), "")
+
+    def set_lot_post_message(self, offer_id: int, text: str) -> None:
+        msgs = self._load_post_messages()
+        cleaned = (text or "").strip()
+        if cleaned:
+            msgs[str(offer_id)] = cleaned
+        else:
+            msgs.pop(str(offer_id), None)
+        self.store.set_setting("fp_lot_post_messages", json.dumps(msgs, ensure_ascii=False))
+
+    async def get_offer_stock(self, sub_id: int, offer_id: int) -> OfferStockInfo:
+        if self._fp_bot is None:
+            raise RuntimeError("FunPay-бот сейчас не подключён.")
+        return await get_offer_stock_info(self._fp_bot, sub_id, offer_id)
+
+    async def add_offer_stock(self, sub_id: int, offer_id: int, raw_text: str) -> tuple[int, OfferStockInfo]:
+        if self._fp_bot is None:
+            raise RuntimeError("FunPay-бот сейчас не подключён.")
+        new_lines = [line.strip() for line in (raw_text or "").splitlines() if line.strip()]
+        if not new_lines:
+            raise ValueError("Отправьте хотя бы одну непустую строку товара.")
+        info = await append_offer_secrets(self._fp_bot, sub_id, offer_id, new_lines, store=self.store)
+        return len(new_lines), info
+
+    async def toggle_offer_autodelivery(self, sub_id: int, offer_id: int) -> OfferStockInfo:
+        if self._fp_bot is None:
+            raise RuntimeError("FunPay-бот сейчас не подключён.")
+        return await toggle_offer_auto_delivery(self._fp_bot, sub_id, offer_id, store=self.store)
+
+    async def toggle_offer_active(self, sub_id: int, offer_id: int) -> OfferStockInfo:
+        if self._fp_bot is None:
+            raise RuntimeError("FunPay-бот сейчас не подключён.")
+        return await toggle_offer_active(self._fp_bot, sub_id, offer_id)
+
+    async def notify_low_stock(self, low_items: list[OfferStockInfo]) -> None:
+        if not low_items or not self._tg_bot or not self.admin_id or not self.notify_enabled:
+            return
+        now = time.time()
+        fresh: list[OfferStockInfo] = []
+        for item in low_items:
+            key = f"low_stock_notified_{item.offer_id}"
+            last_ts_raw = self.store.get_setting(key, "0")
+            last_ts = float(last_ts_raw) if last_ts_raw.replace(".", "", 1).isdigit() else 0.0
+            if now - last_ts >= 6 * 3600:
+                fresh.append(item)
+                self.store.set_setting(key, str(int(now)))
+        if not fresh:
+            return
+
+        for item in fresh[:4]:
+            rem = len(item.secret_lines)
+            badge = "🚨 <b>ТОВАР ЗАКОНЧИЛСЯ (0 шт.)!</b>" if rem == 0 else f"⚠️ <b>Мало товара на складе: {rem} шт.</b>"
+            text = (
+                f"{badge}\n"
+                f"Лот: <b>{html.escape(item.title)}</b>\n"
+                f"Цена: {html.escape(item.price)} · Нажмите ниже, чтобы сразу докинуть строки в автовыдачу:"
+            )
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="📦 Открыть склад и пополнить",
+                        callback_data=f"stock_lot:{item.sub_id}:{item.offer_id}",
+                    )
+                ]]
+            )
+            try:
+                await self._tg_bot.send_message(
+                    chat_id=self.admin_id,
+                    text=text,
+                    reply_markup=kb,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as exc:
+                logger.debug("Failed to send low stock alert: %s", exc)
+
+    async def check_and_notify_low_stock(self, threshold: int = 2) -> list[OfferStockInfo]:
+        if self._fp_bot is None:
+            return []
+        low = await find_low_stock_offers(self._fp_bot, self.store, threshold=threshold)
+        await self.notify_low_stock(low)
+        return low
 
     async def notify_lot_changes(self, changes: list[str], total_count: int) -> None:
         if not changes or not self._tg_bot or not self.admin_id or not self.notify_enabled:

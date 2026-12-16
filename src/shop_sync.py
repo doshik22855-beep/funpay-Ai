@@ -8,10 +8,12 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from funpaybotengine import Bot
+from funpaybotengine.types.enums import SubcategoryType
 
 if TYPE_CHECKING:
     from src.memory_store import MemoryStore
@@ -20,9 +22,25 @@ logger = logging.getLogger(__name__)
 
 LOTS_CATALOG_SETTING_KEY = "lots_catalog_md"
 LOTS_COUNT_SETTING_KEY = "lots_catalog_count"
+LOTS_INDEX_SETTING_KEY = "lots_index_json"
 LOTS_LAST_WATCH_SETTING_KEY = "lots_last_watch_ts"
 RAISE_TARGETS_SETTING_KEY = "fp_raise_targets"
 RAISE_SCHEDULE_SETTING_KEY = "fp_raise_schedule"
+
+
+@dataclass(frozen=True)
+class OfferStockInfo:
+    """Live stock and auto-delivery state of a single FunPay offer."""
+
+    offer_id: int
+    sub_id: int
+    title: str
+    price: str
+    auto_delivery: bool
+    active: bool
+    amount: int
+    secret_lines: tuple[str, ...]
+    payment_msg: str = ""
 
 _SKIP_FIELD_KEYS = {
     "csrf_token",
@@ -152,6 +170,7 @@ async def sync_profile_lots(
     total_count = 0
     detailed_fetched = 0
     raise_targets: list[dict[str, Any]] = []
+    lots_index: list[dict[str, Any]] = []
     seen_categories: set[int] = set()
 
     for otype, sub_dict in (profile.offers or {}).items():
@@ -190,8 +209,18 @@ async def sync_profile_lots(
                         logger.debug("Offer %s page fetch failed: %s", offer_id, exc)
                     await asyncio.sleep(0.15)
 
-                auto_tag = " [АВТОВЫДАЧА]" if _has_auto_delivery(offer, page_obj) else ""
+                is_auto = _has_auto_delivery(offer, page_obj)
+                auto_tag = " [АВТОВЫДАЧА]" if is_auto else ""
                 title = getattr(offer, "title", "") or f"Лот #{offer_id}"
+                if offer_id is not None:
+                    lots_index.append({
+                        "offer_id": int(offer_id),
+                        "sub_id": int(sub_id),
+                        "category": header,
+                        "title": title,
+                        "price": price_str,
+                        "auto_delivery": bool(is_auto),
+                    })
                 lines.append(f"- [#{offer_id}] {title} — {price_str}{auto_tag}")
                 for dline in detail_lines:
                     lines.append(f"  • {dline}")
@@ -203,8 +232,10 @@ async def sync_profile_lots(
     output_path.write_text(catalog_text, encoding="utf-8")
 
     if store is not None:
+        lots_index.sort(key=lambda item: (not item.get("auto_delivery", False), item.get("category", ""), item.get("offer_id", 0)))
         store.set_setting(LOTS_CATALOG_SETTING_KEY, catalog_text)
         store.set_setting(LOTS_COUNT_SETTING_KEY, str(total_count))
+        store.set_setting(LOTS_INDEX_SETTING_KEY, json.dumps(lots_index, ensure_ascii=False))
         store.set_setting(LOTS_LAST_WATCH_SETTING_KEY, str(int(time.time())))
         store.set_setting(RAISE_TARGETS_SETTING_KEY, json.dumps(raise_targets, ensure_ascii=False))
 
@@ -403,3 +434,133 @@ def format_raise_schedule_lines(store: MemoryStore, *, now: float | None = None)
             status = f"⏳ через {hours}ч {rem_m}м" if hours else f"⏳ через {max(1, rem_m)} мин"
         lines.append(f"• <b>{cname}</b>: {status}")
     return lines
+
+
+def load_lots_index(store: MemoryStore) -> list[dict[str, Any]]:
+    """Load cached list of profile lots with sub_id, offer_id, title, price, and auto_delivery."""
+    raw = store.get_setting(LOTS_INDEX_SETTING_KEY, "")
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict) and x.get("offer_id") and x.get("sub_id")]
+    except Exception:
+        pass
+    return []
+
+
+def _fields_to_stock_info(sub_id: int, offer_id: int, fields: object) -> OfferStockInfo:
+    fd = getattr(fields, "fields_dict", {}) or {}
+    raw_secrets = str(fd.get("secrets") or fd.get("fields[secrets]") or "")
+    lines = tuple(line.strip() for line in raw_secrets.splitlines() if line.strip())
+    raw_amt = str(fd.get("amount") or "").strip()
+    amt = int(raw_amt) if raw_amt.isdigit() else len(lines)
+    title = str(fd.get("fields[summary][ru]") or fd.get("fields[summary][en]") or f"Лот #{offer_id}").strip()
+    price = str(fd.get("price") or "—").strip()
+    pay_msg = str(fd.get("fields[payment_msg][ru]") or fd.get("fields[payment_msg][en]") or "").strip()
+    return OfferStockInfo(
+        offer_id=int(offer_id),
+        sub_id=int(sub_id),
+        title=title,
+        price=f"{price} ₽" if price and price[0].isdigit() else price,
+        auto_delivery=fd.get("auto_delivery") == "on",
+        active=fd.get("active") == "on",
+        amount=amt,
+        secret_lines=lines,
+        payment_msg=pay_msg,
+    )
+
+
+async def get_offer_stock_info(bot: Bot, sub_id: int, offer_id: int) -> OfferStockInfo:
+    """Fetch live warehouse/auto-delivery state of an offer from FunPay."""
+    fields = await bot.get_offer_fields(SubcategoryType.OFFERS, int(sub_id), offer_id=int(offer_id))
+    return _fields_to_stock_info(sub_id, offer_id, fields)
+
+
+async def append_offer_secrets(
+    bot: Bot,
+    sub_id: int,
+    offer_id: int,
+    new_items: list[str],
+    store: MemoryStore | None = None,
+) -> OfferStockInfo:
+    """Append stock lines to FunPay offer auto-delivery, enable auto_delivery, and save."""
+    cleaned = [line.strip() for line in new_items if line and line.strip()]
+    if not cleaned:
+        raise ValueError("Список товаров пуст — отправьте хотя бы одну строку.")
+
+    fields = await bot.get_offer_fields(SubcategoryType.OFFERS, int(sub_id), offer_id=int(offer_id))
+    fd = getattr(fields, "fields_dict", {}) or {}
+    existing = [line.strip() for line in str(fd.get("secrets") or "").splitlines() if line.strip()]
+    merged = existing + cleaned
+    fields.set_field("auto_delivery", "on")
+    fields.set_field("active", "on")
+    fields.set_field("secrets", "\n".join(merged))
+    fields.set_field("amount", str(len(merged)))
+    await bot.save_offer_fields(fields)
+
+    if store is not None:
+        idx = load_lots_index(store)
+        for entry in idx:
+            if int(entry.get("offer_id", 0)) == int(offer_id):
+                entry["auto_delivery"] = True
+        idx.sort(key=lambda item: (not item.get("auto_delivery", False), item.get("category", ""), item.get("offer_id", 0)))
+        store.set_setting(LOTS_INDEX_SETTING_KEY, json.dumps(idx, ensure_ascii=False))
+
+    return _fields_to_stock_info(sub_id, offer_id, fields)
+
+
+async def toggle_offer_auto_delivery(
+    bot: Bot,
+    sub_id: int,
+    offer_id: int,
+    store: MemoryStore | None = None,
+) -> OfferStockInfo:
+    """Toggle `auto_delivery` flag on a FunPay offer."""
+    fields = await bot.get_offer_fields(SubcategoryType.OFFERS, int(sub_id), offer_id=int(offer_id))
+    fd = getattr(fields, "fields_dict", {}) or {}
+    new_state = "" if fd.get("auto_delivery") == "on" else "on"
+    fields.set_field("auto_delivery", new_state)
+    await bot.save_offer_fields(fields)
+
+    if store is not None:
+        idx = load_lots_index(store)
+        for entry in idx:
+            if int(entry.get("offer_id", 0)) == int(offer_id):
+                entry["auto_delivery"] = (new_state == "on")
+        idx.sort(key=lambda item: (not item.get("auto_delivery", False), item.get("category", ""), item.get("offer_id", 0)))
+        store.set_setting(LOTS_INDEX_SETTING_KEY, json.dumps(idx, ensure_ascii=False))
+
+    return _fields_to_stock_info(sub_id, offer_id, fields)
+
+
+async def toggle_offer_active(bot: Bot, sub_id: int, offer_id: int) -> OfferStockInfo:
+    """Toggle `active` visibility on a FunPay offer."""
+    fields = await bot.get_offer_fields(SubcategoryType.OFFERS, int(sub_id), offer_id=int(offer_id))
+    fd = getattr(fields, "fields_dict", {}) or {}
+    new_state = "" if fd.get("active") == "on" else "on"
+    fields.set_field("active", new_state)
+    await bot.save_offer_fields(fields)
+    return _fields_to_stock_info(sub_id, offer_id, fields)
+
+
+async def find_low_stock_offers(
+    bot: Bot,
+    store: MemoryStore,
+    *,
+    threshold: int = 2,
+    max_checks: int = 25,
+) -> list[OfferStockInfo]:
+    """Check auto-delivery offers and return those with `<= threshold` items remaining."""
+    low: list[OfferStockInfo] = []
+    auto_lots = [item for item in load_lots_index(store) if item.get("auto_delivery")]
+    for item in auto_lots[:max_checks]:
+        try:
+            info = await get_offer_stock_info(bot, int(item["sub_id"]), int(item["offer_id"]))
+            if info.auto_delivery and info.active and len(info.secret_lines) <= threshold:
+                low.append(info)
+        except Exception as exc:
+            logger.debug("Low stock check skipped for %s: %s", item.get("offer_id"), exc)
+        await asyncio.sleep(0.2)
+    return low

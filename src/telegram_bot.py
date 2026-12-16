@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _FP_CHAT_TAG_RE = re.compile(r"\[FP#([^\]]+)\]")
+_STOCK_ADD_TAG_RE = re.compile(r"\[STOCK_ADD#(\d+)#(\d+)\]")
+_LOT_POSTMSG_TAG_RE = re.compile(r"\[LOT_POSTMSG#(\d+)#(\d+)\]")
 
 MODE_INFO: dict[str, tuple[str, str]] = {
     "gpt": (
@@ -338,17 +340,18 @@ class TelegramAssistantBot:
                     InlineKeyboardButton(text=raise_btn, callback_data="fp:toggle_raise"),
                 ],
                 [
-                    InlineKeyboardButton(text="📦 Лоты и таймер", callback_data="nav:lots"),
+                    InlineKeyboardButton(text="📦 Склад автовыдачи", callback_data="stock:list:0"),
+                    InlineKeyboardButton(text="⏱ Лоты и таймер", callback_data="nav:lots"),
+                ],
+                [
                     InlineKeyboardButton(text="⚡ Заказы и отзывы", callback_data="fp:auto_menu"),
-                ],
-                [
                     InlineKeyboardButton(text="📜 Правила ИИ", callback_data="nav:rules"),
-                    InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="nav:report"),
                 ],
                 [
+                    InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="nav:report"),
                     InlineKeyboardButton(text="👥 Клиенты FunPay", callback_data="fp:memories"),
-                    InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home"),
                 ],
+                [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home")],
             ]
         )
 
@@ -406,13 +409,118 @@ class TelegramAssistantBot:
                     InlineKeyboardButton(text=raise_btn, callback_data="fp:toggle_raise"),
                     InlineKeyboardButton(text=watch_btn, callback_data="fp:toggle_watch"),
                 ],
-                [InlineKeyboardButton(text="💡 Готовые микро-лоты (под автовыдачу)", callback_data="fp:micro_lots")],
+                [
+                    InlineKeyboardButton(text="📦 Склад автовыдачи", callback_data="stock:list:0"),
+                    InlineKeyboardButton(text="💡 Микро-лоты", callback_data="fp:micro_lots"),
+                ],
                 [
                     InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
                     InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
                 ],
             ]
         )
+
+    def _render_stock_list(self, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+        assert self.bridge is not None
+        lots = self.bridge.get_lots_index()
+        if not lots:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🔄 Загрузить лоты с FunPay", callback_data="fp:sync_lots")],
+                    [InlineKeyboardButton(text="⬅️ В пульт FunPay", callback_data="nav:fp")],
+                ]
+            )
+            return (
+                "📦 <b>Склад автовыдачи FunPay</b>\n\n"
+                "Список лотов пока не загружен — нажмите <b>«🔄 Загрузить лоты с FunPay»</b>.",
+                kb,
+            )
+
+        per_page = 6
+        total_pages = max(1, (len(lots) + per_page - 1) // per_page)
+        page = max(0, min(page, total_pages - 1))
+        chunk = lots[page * per_page : (page + 1) * per_page]
+
+        auto_cnt = sum(1 for x in lots if x.get("auto_delivery"))
+        text = (
+            f"📦 <b>Склад и менеджер автовыдачи</b> (стр. {page + 1}/{total_pages})\n\n"
+            f"<blockquote>Всего лотов: <b>{len(lots)}</b> | С автовыдачей: <b>{auto_cnt}</b></blockquote>\n\n"
+            "Нажмите на любой лот ниже, чтобы пополнить склад, включить автовыдачу или задать инструкцию после покупки:"
+        )
+        rows: list[list[InlineKeyboardButton]] = []
+        for item in chunk:
+            mark = "⚡ " if item.get("auto_delivery") else "📄 "
+            title = str(item.get("title") or f"Лот #{item['offer_id']}").strip()
+            short = title[:34] + ("…" if len(title) > 34 else "")
+            rows.append([
+                InlineKeyboardButton(
+                    text=f"{mark}{short} ({item.get('price', '')})",
+                    callback_data=f"stock_lot:{item['sub_id']}:{item['offer_id']}",
+                )
+            ])
+
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"stock:list:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text="🔍 Проверить остатки", callback_data="stock_check"))
+        if page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"stock:list:{page + 1}"))
+        rows.append(nav_row)
+        rows.append([
+            InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
+        ])
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _render_stock_lot_view(self, info: Any) -> tuple[str, InlineKeyboardMarkup]:
+        assert self.bridge is not None
+        ad_label = "✅ ВКЛ" if info.auto_delivery else "⏹ ВЫКЛ"
+        act_label = "🟢 Показан" if info.active else "⏸ Скрыт"
+        stock_cnt = len(info.secret_lines)
+        custom_post = self.bridge.get_lot_post_message(info.offer_id)
+        custom_preview = (custom_post[:100] + "…") if len(custom_post) > 100 else (custom_post or "стандартное приветствие")
+
+        preview_lines = []
+        for idx, line in enumerate(info.secret_lines[:3], start=1):
+            clipped = (line[:55] + "…") if len(line) > 55 else line
+            preview_lines.append(f"{idx}. <code>{html.escape(clipped)}</code>")
+        stock_block = "\n".join(preview_lines) if preview_lines else "<i>(склад автовыдачи пуст)</i>"
+
+        text = (
+            f"📦 <b>Управление лотом</b> <code>#{info.offer_id}</code>\n"
+            f"<b>{html.escape(info.title)}</b>\n\n"
+            "<blockquote>"
+            f"💰 <b>Цена:</b> {html.escape(info.price)} | 👁 <b>Видимость:</b> {act_label}\n"
+            f"⚡ <b>Автовыдача FunPay:</b> {ad_label}\n"
+            f"🗄 <b>В складе строк:</b> <b>{stock_cnt} шт.</b> (Наличие: {info.amount})\n"
+            f"📝 <b>Авто-инструкция бота:</b> {html.escape(custom_preview)}"
+            "</blockquote>\n\n"
+            f"<b>Первые позиции склада:</b>\n{stock_block}"
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="➕ Пополнить склад автовыдачи", callback_data=f"stock_add:{info.sub_id}:{info.offer_id}")],
+                [
+                    InlineKeyboardButton(text=f"⚡ Автовыдача: {'ВКЛ' if info.auto_delivery else 'ВЫКЛ'}", callback_data=f"stock_tgl_ad:{info.sub_id}:{info.offer_id}"),
+                    InlineKeyboardButton(text=f"👁 Лот: {'Показан' if info.active else 'Скрыт'}", callback_data=f"stock_tgl_act:{info.sub_id}:{info.offer_id}"),
+                ],
+                [InlineKeyboardButton(text="📝 Задать авто-инструкцию после покупки", callback_data=f"stock_msg:{info.sub_id}:{info.offer_id}")],
+                [
+                    InlineKeyboardButton(text="⬅️ К складу", callback_data="stock:list:0"),
+                    InlineKeyboardButton(text="🛒 Пульт", callback_data="nav:fp"),
+                ],
+            ]
+        )
+        return text, kb
+
+    async def cmd_stock(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        if not self.bridge or not self.bridge.is_admin(message.from_user.id):
+            await message.answer("🔒 Доступ только для владельца (/admin).")
+            return
+        text, kb = self._render_stock_list(0)
+        await message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
 
     def _format_fp_text(self) -> str:
         assert self.bridge is not None
@@ -1178,6 +1286,86 @@ class TelegramAssistantBot:
                 logger.info("Sent quick template '%s' to FunPay chat %s: %s", tpl_key, chat_id, sent_text)
                 return
 
+        if data.startswith("stock"):
+            if not self.bridge:
+                await callback.answer("FunPay-модуль сейчас не запущен", show_alert=True)
+                return
+            if not self.bridge.is_admin(uid):
+                await callback.answer("Только для владельца (/admin)", show_alert=True)
+                return
+            if data.startswith("stock:list:"):
+                raw_p = data.split(":", 2)[2]
+                page = int(raw_p) if raw_p.isdigit() else 0
+                text, kb = self._render_stock_list(page)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data == "stock_check":
+                low = await self.bridge.check_and_notify_low_stock(threshold=2)
+                if not low:
+                    await callback.answer("✅ Все автовыдачи заполнены (>2 шт. в каждом лоте)!", show_alert=True)
+                else:
+                    await callback.answer(f"⚠️ Найдено {len(low)} лот(ов) с низким остатком!", show_alert=True)
+                return
+            if data.startswith("stock_lot:"):
+                _, sub_s, oid_s = data.split(":", 2)
+                info = await self.bridge.get_offer_stock(int(sub_s), int(oid_s))
+                text, kb = self._render_stock_lot_view(info)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data.startswith("stock_tgl_ad:"):
+                _, sub_s, oid_s = data.split(":", 2)
+                info = await self.bridge.toggle_offer_autodelivery(int(sub_s), int(oid_s))
+                text, kb = self._render_stock_lot_view(info)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer("Автовыдача ВКЛ" if info.auto_delivery else "Автовыдача ВЫКЛ")
+                return
+            if data.startswith("stock_tgl_act:"):
+                _, sub_s, oid_s = data.split(":", 2)
+                info = await self.bridge.toggle_offer_active(int(sub_s), int(oid_s))
+                text, kb = self._render_stock_lot_view(info)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer("Лот показан" if info.active else "Лот скрыт")
+                return
+            if data.startswith("stock_add:"):
+                _, sub_s, oid_s = data.split(":", 2)
+                back_kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[
+                        InlineKeyboardButton(text="⬅️ Назад к лоту", callback_data=f"stock_lot:{sub_s}:{oid_s}")
+                    ]]
+                )
+                await self._safe_edit(
+                    callback,
+                    f"➕ <b>Пополнение склада автовыдачи</b> <code>[STOCK_ADD#{sub_s}#{oid_s}]</code>\n\n"
+                    "<blockquote>Сделайте <b>Reply (Ответить)</b> на это сообщение списком товаров.\n"
+                    "Каждая строка = 1 штука товара (ключ, ссылка или <code>логин:пароль</code>).\n"
+                    "Можно скинуть сразу пачку из 10–100 строк!</blockquote>",
+                    back_kb,
+                )
+                await callback.answer()
+                return
+            if data.startswith("stock_msg:"):
+                _, sub_s, oid_s = data.split(":", 2)
+                current = self.bridge.get_lot_post_message(int(oid_s))
+                cur_txt = html.escape(current[:300]) if current else "<i>(пока не задана)</i>"
+                back_kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[
+                        InlineKeyboardButton(text="⬅️ Назад к лоту", callback_data=f"stock_lot:{sub_s}:{oid_s}")
+                    ]]
+                )
+                await self._safe_edit(
+                    callback,
+                    f"📝 <b>Авто-инструкция после покупки</b> <code>[LOT_POSTMSG#{oid_s}#{sub_s}]</code>\n\n"
+                    f"<b>Сейчас:</b> {cur_txt}\n\n"
+                    "<blockquote>Сделайте <b>Reply (Ответить)</b> на это сообщение текстом инструкции, "
+                    "которую бот сам отправит покупателю сразу после оплаты этого лота.\n"
+                    "Чтобы удалить инструкцию — ответьте словом <code>удалить</code>.</blockquote>",
+                    back_kb,
+                )
+                await callback.answer()
+                return
+
         await callback.answer()
 
     async def _send_reply(self, bot: Bot, chat_id: int, text: str) -> None:
@@ -1313,6 +1501,36 @@ class TelegramAssistantBot:
 
         if not self.bridge or not self.bridge.is_admin(message.from_user.id):
             return False
+
+        stock_match = _STOCK_ADD_TAG_RE.search(source_text)
+        if stock_match:
+            sub_id, offer_id = int(stock_match.group(1)), int(stock_match.group(2))
+            try:
+                added_cnt, info = await self.bridge.add_offer_stock(sub_id, offer_id, message.text)
+                text, kb = self._render_stock_lot_view(info)
+                await message.answer(
+                    f"✅ <b>Загрузил +{added_cnt} шт. в автовыдачу!</b>\n\n{text}",
+                    reply_markup=kb,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception as exc:
+                await message.answer(f"❌ Не удалось пополнить склад лота #{offer_id}: {exc}")
+            return True
+
+        post_match = _LOT_POSTMSG_TAG_RE.search(source_text)
+        if post_match:
+            offer_id, sub_id = int(post_match.group(1)), int(post_match.group(2))
+            val = "" if message.text.strip().lower() in {"удалить", "очистить", "del", "clear"} else message.text.strip()
+            self.bridge.set_lot_post_message(offer_id, val)
+            back_kb = InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(text="📦 Открыть лот", callback_data=f"stock_lot:{sub_id}:{offer_id}")
+                ]]
+            )
+            status_line = "🗑 Инструкция очищена." if not val else f"✅ <b>Сохранил авто-инструкцию для лота #{offer_id}!</b>"
+            await message.answer(status_line, reply_markup=back_kb, parse_mode=ParseMode.HTML)
+            return True
+
         match = _FP_CHAT_TAG_RE.search(source_text)
         if not match:
             return False
@@ -1438,6 +1656,7 @@ class TelegramAssistantBot:
         router.message.register(self.cmd_reset, Command("reset"))
         router.message.register(self.cmd_admin, Command("admin"))
         router.message.register(self.cmd_fp, Command("fp"))
+        router.message.register(self.cmd_stock, Command("stock"))
         router.message.register(self.cmd_lots, Command("lots"))
         router.message.register(self.cmd_raise, Command("raise"))
         router.message.register(self.cmd_report, Command("report"))
@@ -1465,7 +1684,8 @@ class TelegramAssistantBot:
                 BotCommand(command="mode", description="🎭 Режим и FunPay-симулятор"),
                 BotCommand(command="model", description="🧠 Выбрать модель ИИ"),
                 BotCommand(command="fp", description="🛒 Панель управления FunPay"),
-                BotCommand(command="lots", description="📦 Лоты и описания в памяти ИИ"),
+                BotCommand(command="stock", description="📦 Склад и автовыдача лотов"),
+                BotCommand(command="lots", description="⏱ Лоты, таймер и слежка"),
                 BotCommand(command="raise", description="🚀 Поднять лоты на FunPay"),
                 BotCommand(command="teach", description="🎓 Обучить ИИ своему правилу"),
                 BotCommand(command="rules", description="📜 Список правил обучения"),

@@ -382,3 +382,114 @@ def test_exact_timing_raise_scheduler_lot_watcher_and_safe_tg_menu(tmp_path: Pat
         assert any("[TEACH_PROMPT]" in t for t in edited)
     finally:
         store.close()
+
+
+def test_warehouse_stock_add_low_stock_and_lot_post_message(tmp_path: Path):
+    from src.shop_sync import find_low_stock_offers, sync_profile_lots
+
+    class _FakeFields:
+        def __init__(self, fd: dict[str, str]) -> None:
+            self.fields_dict = fd
+
+        def set_field(self, key: str, value: str) -> None:
+            self.fields_dict[key] = value
+
+    class _FakeStorage:
+        async def get_categories(self):
+            return [
+                SimpleNamespace(
+                    id=10,
+                    name="Rust",
+                    subcategories=[SimpleNamespace(type="offer", id=888, name="Прочее")],
+                )
+            ]
+
+        async def get_subcategory(self, otype, sub_id):
+            return SimpleNamespace(type=otype, id=sub_id, name="Прочее")
+
+    class _StockFpBot:
+        def __init__(self) -> None:
+            self.initialized = True
+            self.userid = 500
+            self.username = "NFDOJFDSFI"
+            self.storage = _FakeStorage()
+            self.fields_map: dict[int, _FakeFields] = {
+                9001: _FakeFields({
+                    "fields[summary][ru]": "Twitch Drops Rust",
+                    "price": "15",
+                    "auto_delivery": "on",
+                    "active": "on",
+                    "amount": "1",
+                    "secrets": "acc1:pass1",
+                })
+            }
+
+        async def get_profile_page(self, uid: int):
+            offer = SimpleNamespace(
+                id=9001,
+                title="Twitch Drops Rust",
+                price=SimpleNamespace(value=15.0, character="₽", raw_source=""),
+                auto_delivery=True,
+            )
+            return SimpleNamespace(offers={"offer": {888: [offer]}})
+
+        async def get_offer_page(self, offer_id: int):
+            return SimpleNamespace(auto_delivery=True, fields={"Тип": "Гайды"})
+
+        async def get_offer_fields(self, sub_type, sub_id: int, offer_id: int):
+            return self.fields_map[offer_id]
+
+        async def save_offer_fields(self, fields):
+            return True
+
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+    fp_bot = _StockFpBot()
+    bridge = FunPayTelegramBridge(settings, store)
+    bridge.attach_funpay_bot(fp_bot)  # type: ignore[arg-type]
+
+    try:
+        cnt = asyncio.run(sync_profile_lots(fp_bot, settings.shop_knowledge_path.parent / "lots_catalog.md", store=store))  # type: ignore[arg-type]
+        assert cnt == 1
+        assert len(bridge.get_lots_index()) == 1
+
+        # 1 item left <= threshold 2 -> detected as low stock
+        low = asyncio.run(find_low_stock_offers(fp_bot, store, threshold=2))  # type: ignore[arg-type]
+        assert len(low) == 1 and low[0].offer_id == 9001
+
+        assert bridge.bind_admin(777, "mpxsd06") is True
+        tg_bot = TelegramAssistantBot(
+            settings,
+            FunPayAIAssistant(settings, store, _CaptureAIClient([])),  # type: ignore[arg-type]
+            bridge=bridge,
+        )
+
+        # Admin replies to [STOCK_ADD#888#9001] -> appends 2 more items
+        msg_stock = _FakeTgMessage(
+            uid=777,
+            text="acc2:pass2\nacc3:pass3",
+            reply_text="Пополнение [STOCK_ADD#888#9001]",
+        )
+        handled1 = asyncio.run(tg_bot._try_forward_admin_reply(msg_stock))  # type: ignore[arg-type]
+        assert handled1 is True
+        assert "Загрузил +2 шт." in msg_stock.answers[0]
+        assert len(fp_bot.fields_map[9001].fields_dict["secrets"].splitlines()) == 3
+        assert fp_bot.fields_map[9001].fields_dict["amount"] == "3"
+
+        # Now 3 items > threshold 2 -> low stock list is clear
+        low_after = asyncio.run(find_low_stock_offers(fp_bot, store, threshold=2))  # type: ignore[arg-type]
+        assert low_after == []
+
+        # Admin sets custom post-sale instruction via [LOT_POSTMSG#9001#888]
+        msg_post = _FakeTgMessage(
+            uid=777,
+            text="Привяжите Twitch в настройках Rust и нажмите Check for Missing Drops!",
+            reply_text="Авто-инструкция [LOT_POSTMSG#9001#888]",
+        )
+        handled2 = asyncio.run(tg_bot._try_forward_admin_reply(msg_post))  # type: ignore[arg-type]
+        assert handled2 is True
+        matched = bridge.find_offer_by_title("Twitch Drops Rust", sub_id=888)
+        assert matched is not None and matched["offer_id"] == 9001
+        assert "Check for Missing Drops" in bridge.get_lot_post_message(9001)
+    finally:
+        store.close()

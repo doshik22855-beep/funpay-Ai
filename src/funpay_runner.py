@@ -34,6 +34,7 @@ from src.image_utils import MAX_IMAGE_BYTES, bytes_to_data_url
 from src.shop_sync import (
     LOTS_LAST_WATCH_SETTING_KEY,
     fetch_offer_details_summary,
+    get_offer_stock_info,
     raise_profile_categories,
     sync_and_watch_lots,
     sync_profile_lots,
@@ -336,21 +337,25 @@ class FunPayBotRunner:
         chat_id: int | str,
         order_id: str,
         auto_delivered: bool,
+        custom_body: str = "",
     ) -> None:
         await asyncio.sleep(4.0)
         chat_key = str(chat_id)
         if self.settings.dry_run:
             return
-        if self.bridge and (self.bridge.paused or not self.bridge.auto_greet_enabled):
-            return
         if get_chat_takeover_remaining(self.assistant.store, chat_key) > 0:
             return
-        body = (
-            f"Спасибо за заказ #{order_id}! Товар с автовыдачей уже отправлен — "
-            "если будут вопросы по запуску или настройке, напишите сюда, помогу!"
-            if auto_delivered
-            else f"Спасибо за заказ #{order_id}! Напишите, пожалуйста, нужные детали в этот чат — скоро всё оформим!"
-        )
+        if custom_body.strip():
+            body = custom_body.strip()
+        else:
+            if self.bridge and (self.bridge.paused or not self.bridge.auto_greet_enabled):
+                return
+            body = (
+                f"Спасибо за заказ #{order_id}! Товар с автовыдачей уже отправлен — "
+                "если будут вопросы по запуску или настройке, напишите сюда, помогу!"
+                if auto_delivered
+                else f"Спасибо за заказ #{order_id}! Напишите, пожалуйста, нужные детали в этот чат — скоро всё оформим!"
+            )
         prefix = self.settings.funpay_reply_prefix
         text = sanitize_for_funpay(f"{prefix}\n{body}" if prefix else body)
         try:
@@ -404,10 +409,12 @@ class FunPayBotRunner:
 
             order_chat_id: int | str | None = None
             auto_delivered = False
+            order_sub_id: int | None = None
             try:
                 order_page = await event.get_order_page()
                 order_chat_id = getattr(getattr(order_page, "chat", None), "id", None)
                 auto_delivered = bool(getattr(order_page, "delivered_goods", None))
+                order_sub_id = getattr(order_page, "order_subcategory_id", None)
             except Exception:
                 order_chat_id = None
 
@@ -445,14 +452,35 @@ class FunPayBotRunner:
                     chat_id=str(order_chat_id) if order_chat_id is not None else None,
                 )
 
+            custom_post_msg = ""
+            if self.bridge and title:
+                matched = self.bridge.find_offer_by_title(title, sub_id=order_sub_id)
+                if matched:
+                    oid = int(matched["offer_id"])
+                    sid = int(matched["sub_id"])
+                    custom_post_msg = self.bridge.get_lot_post_message(oid)
+                    if matched.get("auto_delivery"):
+                        try:
+                            stock_info = await get_offer_stock_info(bot, sid, oid)
+                            if stock_info.auto_delivery and len(stock_info.secret_lines) <= 2:
+                                await self.bridge.notify_low_stock([stock_info])
+                        except Exception:
+                            pass
+
             if (
                 order_id
                 and order_chat_id is not None
-                and (not self.bridge or self.bridge.auto_greet_enabled)
+                and (custom_post_msg or not self.bridge or self.bridge.auto_greet_enabled)
                 and self.assistant.store.get_setting(f"greeted_order_{order_id}", "") != "1"
             ):
                 asyncio.create_task(
-                    self._send_delayed_order_greeting(bot, order_chat_id, order_id, auto_delivered)
+                    self._send_delayed_order_greeting(
+                        bot,
+                        order_chat_id,
+                        order_id,
+                        auto_delivered,
+                        custom_body=custom_post_msg,
+                    )
                 )
         except Exception as exc:
             logger.debug("Could not process NewSaleEvent: %s", exc)
@@ -801,6 +829,8 @@ class FunPayBotRunner:
                             logger.info("Слежка за лотами: проверено %d шт., изменений: %d", cnt, len(changes))
                             if changes and self.bridge:
                                 await self.bridge.notify_lot_changes(changes, cnt)
+                            if self.bridge:
+                                await self.bridge.check_and_notify_low_stock(threshold=2)
                         except Exception as exc:
                             logger.debug("Lots watch tick failed: %s", exc)
 

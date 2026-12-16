@@ -465,6 +465,50 @@ class FunPayTelegramBridge:
             msgs.pop(str(offer_id), None)
         self.store.set_setting("fp_lot_post_messages", json.dumps(msgs, ensure_ascii=False))
 
+    def _load_infinite_stock_ids(self) -> set[str]:
+        raw = self.store.get_setting("fp_infinite_stock_offers", "[]")
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                return {str(x) for x in data}
+        except Exception:
+            pass
+        return set()
+
+    def is_infinite_stock(self, offer_id: int) -> bool:
+        return str(offer_id) in self._load_infinite_stock_ids()
+
+    def set_infinite_stock(self, offer_id: int, enabled: bool) -> bool:
+        ids = self._load_infinite_stock_ids()
+        if enabled:
+            ids.add(str(offer_id))
+        else:
+            ids.discard(str(offer_id))
+        self.store.set_setting("fp_infinite_stock_offers", json.dumps(sorted(ids)))
+        return enabled
+
+    async def auto_refill_offer_if_needed(self, sub_id: int, offer_id: int, target_count: int = 250) -> OfferStockInfo | None:
+        if self._fp_bot is None or not self.is_infinite_stock(offer_id):
+            return None
+        info = await get_offer_stock_info(self._fp_bot, sub_id, offer_id)
+        if not info.auto_delivery or not info.secret_lines:
+            return info
+        missing = target_count - len(info.secret_lines)
+        min_batch = 30 if target_count >= 150 else 1
+        if missing < min_batch:
+            return info
+        base_line = info.secret_lines[0]
+        for batch in (missing, min(missing, 50), min(missing, 10)):
+            if batch <= 0:
+                continue
+            try:
+                return await append_offer_secrets(self._fp_bot, sub_id, offer_id, [base_line] * batch, store=self.store)
+            except Exception as exc:
+                if "много товаров" in str(exc).lower():
+                    continue
+                raise
+        return info
+
     async def get_offer_stock(self, sub_id: int, offer_id: int) -> OfferStockInfo:
         if self._fp_bot is None:
             raise RuntimeError("FunPay-бот сейчас не подключён.")

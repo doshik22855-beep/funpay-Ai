@@ -461,7 +461,8 @@ class FunPayBotRunner:
                     custom_post_msg = self.bridge.get_lot_post_message(oid)
                     if matched.get("auto_delivery"):
                         try:
-                            stock_info = await get_offer_stock_info(bot, sid, oid)
+                            refilled = await self.bridge.auto_refill_offer_if_needed(sid, oid, target_count=500)
+                            stock_info = refilled or await get_offer_stock_info(bot, sid, oid)
                             if stock_info.auto_delivery and len(stock_info.secret_lines) <= 2:
                                 await self.bridge.notify_low_stock([stock_info])
                         except Exception:

@@ -477,6 +477,7 @@ class TelegramAssistantBot:
         ad_label = "✅ ВКЛ" if info.auto_delivery else "⏹ ВЫКЛ"
         act_label = "🟢 Показан" if info.active else "⏸ Скрыт"
         stock_cnt = len(info.secret_lines)
+        inf_on = self.bridge.is_infinite_stock(info.offer_id)
         custom_post = self.bridge.get_lot_post_message(info.offer_id)
         custom_preview = (custom_post[:100] + "…") if len(custom_post) > 100 else (custom_post or "стандартное приветствие")
 
@@ -493,6 +494,7 @@ class TelegramAssistantBot:
             f"💰 <b>Цена:</b> {html.escape(info.price)} | 👁 <b>Видимость:</b> {act_label}\n"
             f"⚡ <b>Автовыдача FunPay:</b> {ad_label}\n"
             f"🗄 <b>В складе строк:</b> <b>{stock_cnt} шт.</b> (Наличие: {info.amount})\n"
+            f"♾ <b>Авто-досыпка до 500:</b> {'✅ ВКЛ (бесконечный склад)' if inf_on else '⏹ ВЫКЛ'}\n"
             f"📝 <b>Авто-инструкция бота:</b> {html.escape(custom_preview)}"
             "</blockquote>\n\n"
             f"<b>Первые позиции склада:</b>\n{stock_block}"
@@ -504,6 +506,7 @@ class TelegramAssistantBot:
                     InlineKeyboardButton(text=f"⚡ Автовыдача: {'ВКЛ' if info.auto_delivery else 'ВЫКЛ'}", callback_data=f"stock_tgl_ad:{info.sub_id}:{info.offer_id}"),
                     InlineKeyboardButton(text=f"👁 Лот: {'Показан' if info.active else 'Скрыт'}", callback_data=f"stock_tgl_act:{info.sub_id}:{info.offer_id}"),
                 ],
+                [InlineKeyboardButton(text=f"♾ Бесконечный склад: {'ВКЛ' if inf_on else 'ВЫКЛ'}", callback_data=f"stock_tgl_inf:{info.sub_id}:{info.offer_id}")],
                 [InlineKeyboardButton(text="📝 Задать авто-инструкцию после покупки", callback_data=f"stock_msg:{info.sub_id}:{info.offer_id}")],
                 [
                     InlineKeyboardButton(text="⬅️ К складу", callback_data="stock:list:0"),
@@ -1327,6 +1330,17 @@ class TelegramAssistantBot:
                 text, kb = self._render_stock_lot_view(info)
                 await self._safe_edit(callback, text, kb)
                 await callback.answer("Лот показан" if info.active else "Лот скрыт")
+                return
+            if data.startswith("stock_tgl_inf:"):
+                _, sub_s, oid_s = data.split(":", 2)
+                oid, sub_i = int(oid_s), int(sub_s)
+                enabled = self.bridge.set_infinite_stock(oid, not self.bridge.is_infinite_stock(oid))
+                info = await self.bridge.auto_refill_offer_if_needed(sub_i, oid) if enabled else await self.bridge.get_offer_stock(sub_i, oid)
+                if info is None:
+                    info = await self.bridge.get_offer_stock(sub_i, oid)
+                text, kb = self._render_stock_lot_view(info)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer("♾ Бесконечный склад ВКЛ" if enabled else "♾ Бесконечный склад ВЫКЛ")
                 return
             if data.startswith("stock_add:"):
                 _, sub_s, oid_s = data.split(":", 2)

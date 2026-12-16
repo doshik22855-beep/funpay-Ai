@@ -491,5 +491,12 @@ def test_warehouse_stock_add_low_stock_and_lot_post_message(tmp_path: Path):
         matched = bridge.find_offer_by_title("Twitch Drops Rust", sub_id=888)
         assert matched is not None and matched["offer_id"] == 9001
         assert "Check for Missing Drops" in bridge.get_lot_post_message(9001)
+
+        # Infinite stock mode refills missing items back up to target_count
+        bridge.set_infinite_stock(9001, True)
+        assert bridge.is_infinite_stock(9001) is True
+        refilled = asyncio.run(bridge.auto_refill_offer_if_needed(888, 9001, target_count=10))
+        assert refilled is not None and len(refilled.secret_lines) == 10
+        assert fp_bot.fields_map[9001].fields_dict["amount"] == "10"
     finally:
         store.close()

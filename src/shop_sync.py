@@ -1,10 +1,13 @@
-"""Sync seller's active FunPay profile offers (with full fields/descriptions) and raise offers."""
+"""Sync seller's active FunPay offers, watch for catalog changes, and raise lots right on schedule."""
 
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import logging
+import re
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +20,9 @@ logger = logging.getLogger(__name__)
 
 LOTS_CATALOG_SETTING_KEY = "lots_catalog_md"
 LOTS_COUNT_SETTING_KEY = "lots_catalog_count"
+LOTS_LAST_WATCH_SETTING_KEY = "lots_last_watch_ts"
 RAISE_TARGETS_SETTING_KEY = "fp_raise_targets"
+RAISE_SCHEDULE_SETTING_KEY = "fp_raise_schedule"
 
 _SKIP_FIELD_KEYS = {
     "csrf_token",
@@ -26,6 +31,8 @@ _SKIP_FIELD_KEYS = {
     "secrets",
     "fields[secrets]",
 }
+
+_LOT_LINE_RE = re.compile(r"^- \[#(?P<id>[^\]]+)\]\s+(?P<rest>.+)$")
 
 
 def _has_auto_delivery(offer: object, page: object | None = None) -> bool:
@@ -68,6 +75,51 @@ async def fetch_offer_details_summary(bot: Bot, offer_id: int | str) -> list[str
     return format_offer_fields(fields if isinstance(fields, dict) else None)
 
 
+def parse_lots_snapshot(catalog_text: str) -> dict[str, str]:
+    """Parse markdown catalog into `{lot_id: full_block_signature}` for change tracking."""
+    lots: dict[str, str] = {}
+    current_id: str | None = None
+    current_parts: list[str] = []
+
+    for raw_line in (catalog_text or "").splitlines():
+        line = raw_line.strip()
+        m = _LOT_LINE_RE.match(line)
+        if m:
+            if current_id is not None:
+                lots[current_id] = " | ".join(current_parts)
+            current_id = m.group("id").strip()
+            current_parts = [m.group("rest").strip()]
+        elif current_id is not None and line.startswith("• "):
+            current_parts.append(line[2:].strip())
+        elif current_id is not None and (not line or line.startswith("## ")):
+            lots[current_id] = " | ".join(current_parts)
+            current_id = None
+            current_parts = []
+
+    if current_id is not None:
+        lots[current_id] = " | ".join(current_parts)
+    return lots
+
+
+def diff_lots_snapshots(old_map: dict[str, str], new_map: dict[str, str]) -> list[str]:
+    """Compare previous and latest lot snapshots and return human-readable deltas."""
+    if not old_map:
+        return []
+    changes: list[str] = []
+    for lot_id, summary in new_map.items():
+        if lot_id not in old_map:
+            title_head = summary.split(" | ", 1)[0]
+            changes.append(f"➕ Новый лот [#{lot_id}]: {title_head}")
+        elif old_map[lot_id] != summary:
+            title_head = summary.split(" | ", 1)[0]
+            changes.append(f"✏️ Обновлён лот [#{lot_id}]: {title_head}")
+    for lot_id, summary in old_map.items():
+        if lot_id not in new_map:
+            title_head = summary.split(" | ", 1)[0]
+            changes.append(f"🗑 Снят/продался [#{lot_id}]: {title_head}")
+    return changes
+
+
 async def sync_profile_lots(
     bot: Bot,
     output_path: Path,
@@ -80,7 +132,6 @@ async def sync_profile_lots(
     if not bot.initialized:
         await bot.update()
 
-    # Build (subcategory_type, subcategory_id) -> (category_id, Category.name) lookup
     sub_to_cat: dict[tuple[object, int], tuple[int | None, str]] = {}
     for cat in await bot.storage.get_categories():
         cat_id = getattr(cat, "id", None)
@@ -154,28 +205,118 @@ async def sync_profile_lots(
     if store is not None:
         store.set_setting(LOTS_CATALOG_SETTING_KEY, catalog_text)
         store.set_setting(LOTS_COUNT_SETTING_KEY, str(total_count))
+        store.set_setting(LOTS_LAST_WATCH_SETTING_KEY, str(int(time.time())))
         store.set_setting(RAISE_TARGETS_SETTING_KEY, json.dumps(raise_targets, ensure_ascii=False))
 
     return total_count
 
 
-async def raise_profile_categories(bot: Bot, store: MemoryStore) -> tuple[list[str], list[str]]:
-    """Try raising all cached seller categories on FunPay. Returns `(raised_names, cooldown_or_error_names)`."""
+async def sync_and_watch_lots(
+    bot: Bot,
+    output_path: Path,
+    store: MemoryStore,
+) -> tuple[int, list[str]]:
+    """Sync lots + compare against previous DB snapshot, returning `(total_count, changes)`."""
+    old_text = store.get_setting(LOTS_CATALOG_SETTING_KEY, "")
+    if not old_text and output_path.exists():
+        try:
+            old_text = output_path.read_text(encoding="utf-8")
+        except Exception:
+            old_text = ""
+    old_map = parse_lots_snapshot(old_text)
+
+    count = await sync_profile_lots(bot, output_path, store=store)
+    new_text = store.get_setting(LOTS_CATALOG_SETTING_KEY, "")
+    new_map = parse_lots_snapshot(new_text)
+    changes = diff_lots_snapshots(old_map, new_map)
+    return count, changes
+
+
+def _extract_wait_seconds_from_text(msg: str) -> int:
+    """Parse FunPay cooldown text like `через 2 часа` / `15 минут` / `40 сек` into seconds."""
+    low = (msg or "").lower()
+    total = 0
+    for num_str, unit in re.findall(r"(\d+)\s*(час\w*|h|мин\w*|m|сек\w*|s)", low):
+        n = int(num_str)
+        if unit.startswith(("час", "h")):
+            total += n * 3600
+        elif unit.startswith(("мин", "m")):
+            total += n * 60
+        elif unit.startswith(("сек", "s")):
+            total += n
+    if total > 0:
+        return total
+    return 1800 if "подожд" in low or "wait" in low or "позже" in low else 600
+
+
+def _compute_next_wait(resp: object, now: float) -> tuple[bool, int, str]:
+    """Return `(succeeded, wait_seconds, status_message)` from RaiseOffersResponse or object."""
+    is_error = bool(getattr(resp, "error", False))
+    msg = str(getattr(resp, "msg", "") or "").strip()
+    wait_raw = getattr(resp, "wait", 0)
+    wait_sec = int(wait_raw) if isinstance(wait_raw, (int, float)) and wait_raw > 0 else 0
+
+    if wait_sec <= 0:
+        unlock_raw = getattr(resp, "unlock_at", None)
+        if isinstance(unlock_raw, str) and unlock_raw.strip():
+            try:
+                unlock_dt = dt.datetime.fromisoformat(unlock_raw.strip())
+                if unlock_dt.tzinfo is None:
+                    diff = (unlock_dt - dt.datetime.now()).total_seconds()
+                else:
+                    diff = (unlock_dt - dt.datetime.now(unlock_dt.tzinfo)).total_seconds()
+                if diff > 0:
+                    wait_sec = int(diff)
+            except Exception:
+                pass
+
+    if wait_sec <= 0 and msg:
+        wait_sec = _extract_wait_seconds_from_text(msg)
+
+    if wait_sec <= 0:
+        wait_sec = 4 * 3600 if not is_error else 600
+
+    return (not is_error), max(30, wait_sec), msg
+
+
+def _load_raise_targets(store: MemoryStore) -> list[dict[str, Any]]:
+    raw = store.get_setting(RAISE_TARGETS_SETTING_KEY, "")
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict) and item.get("category_id")]
+    except Exception:
+        pass
+    return []
+
+
+def _load_raise_schedule(store: MemoryStore) -> dict[str, dict[str, Any]]:
+    raw = store.get_setting(RAISE_SCHEDULE_SETTING_KEY, "")
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+async def raise_profile_categories(
+    bot: Bot,
+    store: MemoryStore,
+    *,
+    due_only: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Raise categories right on their FunPay cooldown timer. Returns `(raised_names, waiting_notes)`."""
     if not bot.initialized:
         await bot.update()
 
-    raw_targets = store.get_setting(RAISE_TARGETS_SETTING_KEY, "")
-    targets: list[dict[str, Any]] = []
-    if raw_targets:
-        try:
-            loaded = json.loads(raw_targets)
-            if isinstance(loaded, list):
-                targets = [item for item in loaded if isinstance(item, dict) and item.get("category_id")]
-        except Exception:
-            targets = []
-
+    targets = _load_raise_targets(store)
     if not targets:
-        # Discover from profile offers directly if cache is empty
         profile = await bot.get_profile_page(bot.userid)
         sub_to_cat: dict[tuple[object, int], tuple[int | None, str]] = {}
         for cat in await bot.storage.get_categories():
@@ -194,15 +335,71 @@ async def raise_profile_categories(bot: Bot, store: MemoryStore) -> tuple[list[s
                     targets.append({"category_id": int(cid), "category_name": cname or f"Раздел #{cid}"})
         store.set_setting(RAISE_TARGETS_SETTING_KEY, json.dumps(targets, ensure_ascii=False))
 
+    schedule = _load_raise_schedule(store)
+    now = time.time()
     raised: list[str] = []
     skipped: list[str] = []
+
     for item in targets:
         cat_id = int(item["category_id"])
+        cat_key = str(cat_id)
         cat_name = str(item.get("category_name") or f"Категория #{cat_id}")
+        entry = schedule.get(cat_key, {})
+        next_at = float(entry.get("next_raise_at") or 0.0)
+
+        if due_only and next_at > now:
+            rem_min = max(1, int((next_at - now) // 60))
+            skipped.append(f"{cat_name} (через {rem_min} мин)")
+            continue
+
         try:
-            await bot.raise_offers(cat_id)
-            raised.append(cat_name)
+            resp = await bot.raise_offers(cat_id)
+            ok, wait_sec, msg = _compute_next_wait(resp, now)
+            schedule[cat_key] = {
+                "category_name": cat_name,
+                "next_raise_at": now + wait_sec + 3,
+                "last_raised_at": now if ok else float(entry.get("last_raised_at") or 0.0),
+                "last_msg": msg or ("Поднято" if ok else "На таймере"),
+            }
+            if ok:
+                raised.append(cat_name)
+            else:
+                skipped.append(f"{cat_name}: {msg or f'ждём {wait_sec // 60} мин'}")
         except Exception as exc:
+            wait_sec = _extract_wait_seconds_from_text(str(exc))
+            schedule[cat_key] = {
+                "category_name": cat_name,
+                "next_raise_at": now + wait_sec,
+                "last_raised_at": float(entry.get("last_raised_at") or 0.0),
+                "last_msg": str(exc)[:120],
+            }
             skipped.append(f"{cat_name} ({exc})")
         await asyncio.sleep(0.35)
+
+    store.set_setting(RAISE_SCHEDULE_SETTING_KEY, json.dumps(schedule, ensure_ascii=False))
     return raised, skipped
+
+
+def format_raise_schedule_lines(store: MemoryStore, *, now: float | None = None) -> list[str]:
+    """Format per-category cooldown timers for Telegram display."""
+    targets = _load_raise_targets(store)
+    schedule = _load_raise_schedule(store)
+    ts = time.time() if now is None else now
+    if not targets and not schedule:
+        return ["• Категории ещё не загружены (нажмите «🔄 Изучить лоты»)."]
+
+    lines: list[str] = []
+    items = targets or [{"category_id": k, "category_name": v.get("category_name", f"#{k}")} for k, v in schedule.items()]
+    for item in items[:10]:
+        ck = str(item["category_id"])
+        cname = str(item.get("category_name") or f"Раздел #{ck}")
+        entry = schedule.get(ck, {})
+        next_at = float(entry.get("next_raise_at") or 0.0)
+        if next_at <= ts:
+            status = "🟢 можно поднять прямо сейчас"
+        else:
+            rem = int(next_at - ts)
+            hours, rem_m = divmod(rem // 60, 60)
+            status = f"⏳ через {hours}ч {rem_m}м" if hours else f"⏳ через {max(1, rem_m)} мин"
+        lines.append(f"• <b>{cname}</b>: {status}")
+    return lines

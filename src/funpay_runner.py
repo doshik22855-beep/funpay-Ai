@@ -23,8 +23,10 @@ from src.assistant import FunPayAIAssistant
 from src.config import Settings
 from src.image_utils import MAX_IMAGE_BYTES, bytes_to_data_url
 from src.shop_sync import (
+    LOTS_LAST_WATCH_SETTING_KEY,
     fetch_offer_details_summary,
     raise_profile_categories,
+    sync_and_watch_lots,
     sync_profile_lots,
 )
 from src.text_sanitizer import sanitize_for_funpay
@@ -509,30 +511,33 @@ class FunPayBotRunner:
 
         await self._refresh_counterparties(bot, force=True)
 
-        async def _periodic_lots_sync() -> None:
-            catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
+        async def _smart_monitor_loop() -> None:
+            """Check per-category FunPay raise timers every 30s and watch lot changes every 15m."""
             while True:
-                await asyncio.sleep(6 * 3600)
-                try:
-                    cnt = await sync_profile_lots(bot, catalog_path, store=self.assistant.store)
-                    logger.info("Плановое обновление лотов профиля: %d", cnt)
-                except Exception as exc:
-                    logger.debug("Periodic lots sync skipped: %s", exc)
+                await asyncio.sleep(30)
+                if self.bridge and self.bridge.auto_raise_enabled:
+                    try:
+                        raised, _ = await raise_profile_categories(bot, self.assistant.store, due_only=True)
+                        if raised:
+                            logger.info("Подняты лоты по таймингу: %s", ", ".join(raised))
+                            await self.bridge.notify_lots_raised(raised)
+                    except Exception as exc:
+                        logger.debug("Smart raise tick failed: %s", exc)
 
-        async def _periodic_auto_raise() -> None:
-            while True:
-                await asyncio.sleep(35 * 60)
-                if not self.bridge or not self.bridge.auto_raise_enabled:
-                    continue
-                try:
-                    raised, _ = await raise_profile_categories(bot, self.assistant.store)
-                    if raised:
-                        logger.info("Авто-поднятие лотов: %s", ", ".join(raised))
-                except Exception as exc:
-                    logger.debug("Auto-raise tick failed: %s", exc)
+                watch_on = True if not self.bridge else self.bridge.lots_watch_enabled
+                if watch_on:
+                    raw_ts = self.assistant.store.get_setting(LOTS_LAST_WATCH_SETTING_KEY, "0")
+                    last_ts = int(raw_ts) if raw_ts.isdigit() else 0
+                    if time.time() - last_ts >= 15 * 60:
+                        try:
+                            cnt, changes = await sync_and_watch_lots(bot, catalog_path, self.assistant.store)
+                            logger.info("Слежка за лотами: проверено %d шт., изменений: %d", cnt, len(changes))
+                            if changes and self.bridge:
+                                await self.bridge.notify_lot_changes(changes, cnt)
+                        except Exception as exc:
+                            logger.debug("Lots watch tick failed: %s", exc)
 
-        sync_task = asyncio.create_task(_periodic_lots_sync())
-        raise_task = asyncio.create_task(_periodic_auto_raise())
+        monitor_task = asyncio.create_task(_smart_monitor_loop())
 
         router = Router(name="ai_assistant_router")
         router.on_new_message(
@@ -552,8 +557,7 @@ class FunPayBotRunner:
         try:
             await bot.listen_events(dp, config=runner_cfg)
         finally:
-            sync_task.cancel()
-            raise_task.cancel()
+            monitor_task.cancel()
             for batch in list(self._batches.values()):
                 if batch.timer_task and not batch.timer_task.done():
                     batch.timer_task.cancel()

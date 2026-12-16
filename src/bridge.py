@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 import html
 import logging
+import time
 from typing import TYPE_CHECKING
 
 from aiogram.enums import ParseMode
@@ -16,8 +17,10 @@ from src.memory_store import MemoryStore
 from src.shop_sync import (
     LOTS_CATALOG_SETTING_KEY,
     LOTS_COUNT_SETTING_KEY,
+    LOTS_LAST_WATCH_SETTING_KEY,
+    format_raise_schedule_lines,
     raise_profile_categories,
-    sync_profile_lots,
+    sync_and_watch_lots,
 )
 from src.text_sanitizer import sanitize_for_funpay
 
@@ -89,6 +92,13 @@ class FunPayTelegramBridge:
 
     def set_auto_raise_enabled(self, enabled: bool) -> None:
         self.store.set_setting("fp_auto_raise", "1" if enabled else "0")
+
+    @property
+    def lots_watch_enabled(self) -> bool:
+        return self.store.get_setting("fp_lots_watch", "1") == "1"
+
+    def set_lots_watch_enabled(self, enabled: bool) -> None:
+        self.store.set_setting("fp_lots_watch", "1" if enabled else "0")
 
     async def notify_buyer_message(
         self,
@@ -184,16 +194,51 @@ class FunPayTelegramBridge:
         await self._fp_bot.send_message(chat_id=target_chat, text=cleaned)
         return cleaned
 
-    async def sync_lots(self) -> int:
+    async def sync_lots(self) -> tuple[int, list[str]]:
         if self._fp_bot is None:
             raise RuntimeError("FunPay-бот сейчас не подключён.")
         catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
-        return await sync_profile_lots(self._fp_bot, catalog_path, store=self.store)
+        return await sync_and_watch_lots(self._fp_bot, catalog_path, self.store)
 
-    async def raise_lots(self) -> tuple[list[str], list[str]]:
+    async def raise_lots(self, *, due_only: bool = False) -> tuple[list[str], list[str]]:
         if self._fp_bot is None:
             raise RuntimeError("FunPay-бот сейчас не подключён.")
-        return await raise_profile_categories(self._fp_bot, self.store)
+        return await raise_profile_categories(self._fp_bot, self.store, due_only=due_only)
+
+    async def notify_lot_changes(self, changes: list[str], total_count: int) -> None:
+        if not changes or not self._tg_bot or not self.admin_id or not self.notify_enabled:
+            return
+        preview = "\n".join(html.escape(c) for c in changes[:10])
+        if len(changes) > 10:
+            preview += f"\n… и ещё {len(changes) - 10} изм."
+        text = (
+            f"👀 <b>Слежка за лотами FunPay</b>\n"
+            f"Обнаружены изменения в профиле (активных лотов: <b>{total_count}</b>), ИИ уже переучил каталог:\n\n"
+            f"<blockquote>{preview}</blockquote>"
+        )
+        try:
+            await self._tg_bot.send_message(
+                chat_id=self.admin_id,
+                text=text[:4000],
+                parse_mode=ParseMode.HTML,
+                disable_notification=True,
+            )
+        except Exception as exc:
+            logger.debug("Failed to notify lot changes: %s", exc)
+
+    async def notify_lots_raised(self, raised_names: list[str]) -> None:
+        if not raised_names or not self._tg_bot or not self.admin_id or not self.notify_enabled:
+            return
+        text = f"🚀 <b>Лоты подняты по таймингу:</b> {', '.join(html.escape(n) for n in raised_names)}"
+        try:
+            await self._tg_bot.send_message(
+                chat_id=self.admin_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                disable_notification=True,
+            )
+        except Exception as exc:
+            logger.debug("Failed to notify lot raise: %s", exc)
 
     def format_learned_lots(self) -> str:
         catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
@@ -203,23 +248,43 @@ class FunPayTelegramBridge:
                 text = catalog_path.read_text(encoding="utf-8").strip()
             except Exception:
                 text = ""
-        if not text:
-            return (
-                "📦 <b>Изученные лоты FunPay</b>\n\n"
-                "Каталог ещё не загружен. Нажмите <b>🔄 Изучить лоты сейчас</b>, чтобы ИИ прочитал все карточки, цены и серверы."
-            )
 
-        count = self.store.get_setting(LOTS_COUNT_SETTING_KEY, "")
-        bullet_lines = [
-            line.strip()
-            for line in text.splitlines()
-            if line.strip().startswith(("## ", "- [#", "• "))
+        count = self.store.get_setting(LOTS_COUNT_SETTING_KEY, "0") or "0"
+        raise_status = "🟢 В тайминг (активно)" if self.auto_raise_enabled else "⏹ Выключено"
+        watch_status = "👀 Каждые 15 мин" if self.lots_watch_enabled else "⏹ Выключено"
+        last_watch_raw = self.store.get_setting(LOTS_LAST_WATCH_SETTING_KEY, "")
+        if last_watch_raw.isdigit():
+            mins_ago = max(0, int((time.time() - int(last_watch_raw)) // 60))
+            last_watch_str = f"{mins_ago} мин назад"
+        else:
+            last_watch_str = "ещё не проверялось"
+
+        schedule_lines = format_raise_schedule_lines(self.store)
+        parts = [
+            f"📦 <b>Лоты, тайминг поднятия и слежка</b> ({count} шт.)\n",
+            "<blockquote>"
+            f"🚀 <b>Авто-поднятие:</b> {raise_status}\n"
+            f"👀 <b>Слежка за лотами:</b> {watch_status} ({last_watch_str})"
+            "</blockquote>\n",
+            "<b>Таймер категорий FunPay:</b>",
+            *schedule_lines,
         ]
-        preview = "\n".join(bullet_lines[:35])
-        if len(bullet_lines) > 35:
-            preview += f"\n… и ещё {len(bullet_lines) - 35} строк(и) в полном каталоге"
-        header = f"📦 <b>Изученные лоты в памяти ИИ</b>" + (f" ({count} шт.)" if count else "")
-        return f"{header}\n\n<blockquote>{html.escape(preview[:3400])}</blockquote>"
+
+        if text:
+            bullet_lines = [
+                line.strip()
+                for line in text.splitlines()
+                if line.strip().startswith(("## ", "- [#", "• "))
+            ]
+            preview = "\n".join(bullet_lines[:22])
+            if len(bullet_lines) > 22:
+                preview += f"\n… и ещё {len(bullet_lines) - 22} строк(и)"
+            parts.append("\n<b>Каталог в памяти ИИ:</b>")
+            parts.append(f"<blockquote>{html.escape(preview[:2200])}</blockquote>")
+        else:
+            parts.append("\n<i>Каталог пока пустой — нажмите «🔄 Изучить сейчас».</i>")
+
+        return "\n".join(parts)[:4000]
 
     def format_daily_report(self, hours: int = 24) -> str:
         stats = self.store.get_period_stats(hours=hours)

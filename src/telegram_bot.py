@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatAction, ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     BotCommand,
@@ -160,16 +161,16 @@ class TelegramAssistantBot:
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _build_main_reply_keyboard(self) -> ReplyKeyboardMarkup:
-        """Compact persistent bottom bar for one-tap access inside Telegram."""
+        """Compact persistent bottom bar for one-tap navigation inside Telegram."""
         return ReplyKeyboardMarkup(
             keyboard=[
-                [KeyboardButton(text="🛒 Пульт FunPay"), KeyboardButton(text="🎭 Режимы ИИ")],
-                [KeyboardButton(text="🎓 Обучить ИИ"), KeyboardButton(text="📜 Правила")],
-                [KeyboardButton(text="📊 Отчёт 24ч"), KeyboardButton(text="⚙️ Статус и модель")],
+                [KeyboardButton(text="🏠 Меню"), KeyboardButton(text="🛒 Пульт FunPay")],
+                [KeyboardButton(text="📦 Лоты и таймер"), KeyboardButton(text="🎭 Режимы ИИ")],
+                [KeyboardButton(text="📜 Правила"), KeyboardButton(text="⚙️ Статус")],
             ],
             resize_keyboard=True,
             is_persistent=True,
-            input_field_placeholder="Напишите запрос или выберите раздел…",
+            input_field_placeholder="Напишите сообщение или нажмите кнопку ниже…",
         )
 
     def _build_home_keyboard(self) -> InlineKeyboardMarkup:
@@ -177,15 +178,19 @@ class TelegramAssistantBot:
             inline_keyboard=[
                 [
                     InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
-                    InlineKeyboardButton(text="🎭 Режимы / Симулятор", callback_data="nav:mode"),
+                    InlineKeyboardButton(text="📦 Лоты и таймер", callback_data="nav:lots"),
                 ],
                 [
+                    InlineKeyboardButton(text="🎭 Режимы ИИ", callback_data="nav:mode"),
                     InlineKeyboardButton(text="🧠 Модель ИИ", callback_data="nav:model"),
-                    InlineKeyboardButton(text="🎓 Обучить ИИ", callback_data="fp:teach"),
                 ],
                 [
-                    InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="nav:report"),
-                    InlineKeyboardButton(text="⚙️ Статус", callback_data="nav:status"),
+                    InlineKeyboardButton(text="📜 Правила ИИ", callback_data="nav:rules"),
+                    InlineKeyboardButton(text="📊 Отчёт 24ч", callback_data="nav:report"),
+                ],
+                [
+                    InlineKeyboardButton(text="🗂 Память", callback_data="nav:memory"),
+                    InlineKeyboardButton(text="⚙️ Настройки", callback_data="nav:status"),
                 ],
             ]
         )
@@ -195,7 +200,7 @@ class TelegramAssistantBot:
             inline_keyboard=[
                 [
                     InlineKeyboardButton(text="🧠 Сменить модель", callback_data="nav:model"),
-                    InlineKeyboardButton(text="🗂 Память симулятора", callback_data="nav:memory"),
+                    InlineKeyboardButton(text="🎭 Сменить режим", callback_data="nav:mode"),
                 ],
                 [
                     InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
@@ -210,7 +215,7 @@ class TelegramAssistantBot:
             if m.fact_key.startswith("owner_rule_")
         ]
         rows: list[list[InlineKeyboardButton]] = []
-        for rule in rules[:12]:
+        for rule in rules[:10]:
             short = rule.content.strip()
             if len(short) > 26:
                 short = short[:25] + "…"
@@ -221,10 +226,42 @@ class TelegramAssistantBot:
                 )
             ])
         rows.append([
-            InlineKeyboardButton(text="🎓 Добавить правило", callback_data="fp:teach"),
+            InlineKeyboardButton(text="🎓 Добавить правило", callback_data="nav:teach"),
             InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
         ])
         rows.append([InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home")])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _build_teach_keyboard(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📜 К списку правил", callback_data="nav:rules")],
+                [
+                    InlineKeyboardButton(text="🛒 В пульт FunPay", callback_data="nav:fp"),
+                    InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home"),
+                ],
+            ]
+        )
+
+    def _build_report_keyboard(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 Обновить отчёт", callback_data="nav:report")],
+                [
+                    InlineKeyboardButton(text="🛒 В пульт FunPay", callback_data="nav:fp"),
+                    InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home"),
+                ],
+            ]
+        )
+
+    def _build_memory_keyboard(self, show_clear: bool = True) -> InlineKeyboardMarkup:
+        rows: list[list[InlineKeyboardButton]] = []
+        if show_clear:
+            rows.append([InlineKeyboardButton(text="🧹 Очистить память симулятора", callback_data="reset:memory")])
+        rows.append([
+            InlineKeyboardButton(text="🎭 Режимы", callback_data="nav:mode"),
+            InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home"),
+        ])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _format_home_text(self, user_id: int, first_name: str) -> str:
@@ -232,23 +269,24 @@ class TelegramAssistantBot:
         name = html.escape(first_name or "друг")
         db_kind = "PostgreSQL" if self.assistant.store.is_postgres else "SQLite"
         fp_state = (
-            "⏸ На паузе" if (self.bridge and self.bridge.paused)
-            else ("🟢 В сети" if (self.bridge and self.bridge.fp_ready) else "⚪️ Не подключён")
+            "⏸ Пауза" if (self.bridge and self.bridge.paused)
+            else ("🟢 Активен" if (self.bridge and self.bridge.fp_ready) else "⚪️ Выкл")
         )
+        raise_state = "🟢 в тайминг" if (self.bridge and self.bridge.auto_raise_enabled) else "⏹ выкл"
+        lots_count = self.assistant.store.get_setting("lots_catalog_count", "0") or "0"
         rules_count = sum(
             1 for m in self.assistant.store.list_memories(scope="global")
             if m.fact_key.startswith("owner_rule_")
         )
         return (
-            f"👋 <b>Привет, {name}!</b> Ассистент на связи.\n\n"
+            f"🎛 <b>Главное меню</b> — {name}\n\n"
             "<blockquote>"
-            f"🎭 <b>Режим:</b> {html.escape(_mode_label(state.mode))}\n"
-            f"🧠 <b>Модель:</b> {html.escape(_model_label(state.model))}\n"
-            f"🛒 <b>FunPay:</b> {fp_state}\n"
-            f"📜 <b>Правил обучения:</b> {rules_count} | 🗄 {db_kind}"
+            f"🛒 <b>FunPay:</b> {fp_state} | 📦 <b>Лотов:</b> {lots_count}\n"
+            f"🚀 <b>Поднятие:</b> {raise_state} | 📜 <b>Правил:</b> {rules_count}\n"
+            f"🎭 <b>Режим ТГ:</b> {html.escape(_mode_label(state.mode))}\n"
+            f"🧠 <b>Модель:</b> {html.escape(_model_label(state.model))} | 🗄 {db_kind}"
             "</blockquote>\n\n"
-            "📸 <i>Пишите текстом или кидайте скриншоты — я понимаю фото.</i>\n"
-            "👇 <i>Быстрые кнопки закреплены внизу чата.</i>"
+            "💡 <i>Все разделы открываются прямо в этом окне кнопками ниже.</i>"
         )
 
     def _format_mode_text(self, user_id: int) -> str:
@@ -270,12 +308,12 @@ class TelegramAssistantBot:
             return
         name = message.from_user.first_name or message.from_user.username or "друг"
         await message.answer(
-            self._format_home_text(message.from_user.id, name),
+            "⚡ Нижняя панель закреплена",
             reply_markup=self._build_main_reply_keyboard(),
-            parse_mode=ParseMode.HTML,
+            disable_notification=True,
         )
         await message.answer(
-            "🎛 <b>Быстрое управление</b>",
+            self._format_home_text(message.from_user.id, name),
             reply_markup=self._build_home_keyboard(),
             parse_mode=ParseMode.HTML,
         )
@@ -289,7 +327,7 @@ class TelegramAssistantBot:
             "🔔 Уведомления: ВКЛ" if self.bridge.notify_enabled else "🔕 Уведомления: ВЫКЛ"
         )
         raise_btn = (
-            "⬆️ Авто-поднятие: ВКЛ" if self.bridge.auto_raise_enabled else "⬆️ Авто-поднятие: ВЫКЛ"
+            "🚀 Авто-поднятие: ВКЛ" if self.bridge.auto_raise_enabled else "🚀 Авто-поднятие: ВЫКЛ"
         )
         return InlineKeyboardMarkup(
             inline_keyboard=[
@@ -299,29 +337,42 @@ class TelegramAssistantBot:
                     InlineKeyboardButton(text=raise_btn, callback_data="fp:toggle_raise"),
                 ],
                 [
-                    InlineKeyboardButton(text="📦 Изученные лоты", callback_data="fp:lots"),
-                    InlineKeyboardButton(text="🔄 Изучить заново", callback_data="fp:sync_lots"),
+                    InlineKeyboardButton(text="📦 Лоты и таймер", callback_data="nav:lots"),
+                    InlineKeyboardButton(text="📜 Правила ИИ", callback_data="nav:rules"),
                 ],
                 [
-                    InlineKeyboardButton(text="🚀 Поднять лоты", callback_data="fp:raise_lots"),
-                    InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="fp:report"),
+                    InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="nav:report"),
+                    InlineKeyboardButton(text="👥 Клиенты FunPay", callback_data="fp:memories"),
                 ],
-                [
-                    InlineKeyboardButton(text="🎓 Обучить ИИ", callback_data="fp:teach"),
-                    InlineKeyboardButton(text="📜 Правила ИИ", callback_data="fp:rules"),
-                ],
-                [
-                    InlineKeyboardButton(text="🧠 Память FunPay", callback_data="fp:memories"),
-                    InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home"),
-                ],
+                [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home")],
             ]
         )
 
     def _build_lots_keyboard(self) -> InlineKeyboardMarkup:
+        raise_btn = (
+            "⬆️ Авто-поднятие: ВКЛ"
+            if (self.bridge and self.bridge.auto_raise_enabled)
+            else "⬆️ Авто-поднятие: ВЫКЛ"
+        )
+        watch_btn = (
+            "👀 Слежка за лотами: ВКЛ"
+            if (not self.bridge or self.bridge.lots_watch_enabled)
+            else "👀 Слежка за лотами: ВЫКЛ"
+        )
         return InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🔄 Изучить лоты заново", callback_data="fp:sync_lots")],
-                [InlineKeyboardButton(text="⬅️ В пульт FunPay", callback_data="nav:fp")],
+                [
+                    InlineKeyboardButton(text="🚀 Поднять сейчас", callback_data="fp:raise_lots"),
+                    InlineKeyboardButton(text="🔄 Переизучить", callback_data="fp:sync_lots"),
+                ],
+                [
+                    InlineKeyboardButton(text=raise_btn, callback_data="fp:toggle_raise"),
+                    InlineKeyboardButton(text=watch_btn, callback_data="fp:toggle_watch"),
+                ],
+                [
+                    InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
+                    InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
+                ],
             ]
         )
 
@@ -330,19 +381,40 @@ class TelegramAssistantBot:
         auto_status = "⏸ НА ПАУЗЕ (только уведомления)" if self.bridge.paused else "✅ ВКЛЮЧЕНЫ"
         fp_conn = "🟢 Подключён" if self.bridge.fp_ready else "🔴 Не запущен"
         notify_status = "🔔 ВКЛ" if self.bridge.notify_enabled else "🔕 ВЫКЛ"
-        raise_status = "⬆️ ВКЛ (раз в 35 мин)" if self.bridge.auto_raise_enabled else "⏹ ВЫКЛ"
+        raise_status = "🟢 В тайминг FunPay" if self.bridge.auto_raise_enabled else "⏹ ВЫКЛ"
+        watch_status = "👀 Активна (каждые 15м)" if self.bridge.lots_watch_enabled else "⏹ ВЫКЛ"
         lots_count = self.assistant.store.get_setting("lots_catalog_count", "0") or "0"
         return (
             "🛒 <b>Пульт реального FunPay</b>\n\n"
             "<blockquote>"
-            f"📡 <b>Статус:</b> {fp_conn}\n"
-            f"🤖 <b>Автоответы ИИ:</b> {auto_status}\n"
-            f"📩 <b>Уведомления в ТГ:</b> {notify_status}\n"
-            f"📦 <b>Изучено лотов ИИ:</b> {lots_count}\n"
-            f"🚀 <b>Авто-поднятие лотов:</b> {raise_status}"
+            f"📡 <b>Аккаунт:</b> {fp_conn}\n"
+            f"🤖 <b>Автоответы:</b> {auto_status}\n"
+            f"📩 <b>Уведомления:</b> {notify_status}\n"
+            f"📦 <b>Изучено лотов:</b> {lots_count}\n"
+            f"🚀 <b>Поднятие:</b> {raise_status}\n"
+            f"👀 <b>Слежка:</b> {watch_status}"
             "</blockquote>\n\n"
-            "💡 <i>Чтобы ответить покупателю на FunPay вручную, сделайте Reply на его уведомление в Telegram.</i>"
+            "💡 <i>Ответить покупателю на FunPay вручную = Reply на его уведомление.</i>"
         )
+
+    async def _safe_edit(
+        self,
+        callback: CallbackQuery,
+        text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        if not callback.message:
+            return
+        try:
+            await callback.message.edit_text(
+                text,
+                reply_markup=reply_markup,
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            await callback.message.answer(text, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
 
     async def cmd_admin(self, message: Message, command: CommandObject) -> None:
         if not message.from_user or not self.bridge:
@@ -419,7 +491,11 @@ class TelegramAssistantBot:
         if not self.bridge.is_admin(message.from_user.id):
             await message.answer("🔒 Доступ только для владельца. Привяжитесь командой /admin.")
             return
-        await message.answer(self.bridge.format_daily_report(hours=24), parse_mode=ParseMode.HTML)
+        await message.answer(
+            self.bridge.format_daily_report(hours=24),
+            reply_markup=self._build_report_keyboard(),
+            parse_mode=ParseMode.HTML,
+        )
 
     def _can_teach(self, user_id: int) -> bool:
         return self.bridge is None or self.bridge.is_admin(user_id)
@@ -609,7 +685,11 @@ class TelegramAssistantBot:
     async def cmd_memory(self, message: Message) -> None:
         if not message.from_user:
             return
-        await message.answer(self._format_sim_memory_text(message.from_user.id), parse_mode=ParseMode.HTML)
+        await message.answer(
+            self._format_sim_memory_text(message.from_user.id),
+            reply_markup=self._build_memory_keyboard(True),
+            parse_mode=ParseMode.HTML,
+        )
 
     async def cmd_reset(self, message: Message) -> None:
         if not message.from_user:
@@ -634,63 +714,97 @@ class TelegramAssistantBot:
         uid = callback.from_user.id
         data = callback.data
 
+        try:
+            await self._dispatch_callback(callback, uid, data)
+        except Exception as exc:
+            logger.exception("Callback error (%s): %s", data, exc)
+            try:
+                await callback.answer(f"Ошибка: {str(exc)[:140]}", show_alert=True)
+            except Exception:
+                pass
+
+    async def _dispatch_callback(self, callback: CallbackQuery, uid: int, data: str) -> None:
         if data.startswith("nav:"):
             target = data.split(":", 1)[1]
             name = callback.from_user.first_name or callback.from_user.username or "друг"
             if target == "home":
-                await callback.message.edit_text(
-                    self._format_home_text(uid, name),
-                    reply_markup=self._build_home_keyboard(),
-                    parse_mode=ParseMode.HTML,
-                )
+                await self._safe_edit(callback, self._format_home_text(uid, name), self._build_home_keyboard())
                 await callback.answer()
                 return
             if target == "mode":
                 state = self._get_state(uid)
-                await callback.message.edit_text(
+                await self._safe_edit(
+                    callback,
                     self._format_mode_text(uid),
-                    reply_markup=self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
-                    parse_mode=ParseMode.HTML,
+                    self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
                 )
                 await callback.answer()
                 return
             if target == "model":
                 state = self._get_state(uid)
-                await callback.message.edit_text(
-                    f"🧠 <b>Текущая модель:</b> {html.escape(_model_label(state.model))}\n\nВыбери модель:",
-                    reply_markup=self._build_model_keyboard(state.model),
-                    parse_mode=ParseMode.HTML,
+                await self._safe_edit(
+                    callback,
+                    f"🧠 <b>Выбор модели нейросети</b>\n\n<blockquote><b>Текущая:</b> {html.escape(_model_label(state.model))}</blockquote>",
+                    self._build_model_keyboard(state.model),
                 )
                 await callback.answer()
                 return
             if target == "fp":
-                if not self.bridge or not self.bridge.is_admin(uid):
+                if not self.bridge:
+                    await callback.answer("FunPay-модуль сейчас не запущен", show_alert=True)
+                    return
+                if not self.bridge.is_admin(uid):
                     await callback.answer("Сначала привяжитесь: /admin код", show_alert=True)
                     return
-                await callback.message.edit_text(
-                    self._format_fp_text(),
-                    reply_markup=self._build_fp_keyboard(),
-                    parse_mode=ParseMode.HTML,
+                await self._safe_edit(callback, self._format_fp_text(), self._build_fp_keyboard())
+                await callback.answer()
+                return
+            if target == "lots":
+                if not self.bridge:
+                    await callback.answer("FunPay-модуль сейчас не запущен", show_alert=True)
+                    return
+                if not self.bridge.is_admin(uid):
+                    await callback.answer("Сначала привяжитесь: /admin код", show_alert=True)
+                    return
+                await self._safe_edit(callback, self.bridge.format_learned_lots(), self._build_lots_keyboard())
+                await callback.answer()
+                return
+            if target == "rules":
+                if not self._can_teach(uid):
+                    await callback.answer("Только для владельца (/admin)", show_alert=True)
+                    return
+                await self._safe_edit(callback, self._format_rules_text(), self._build_rules_keyboard())
+                await callback.answer()
+                return
+            if target == "teach":
+                if not self._can_teach(uid):
+                    await callback.answer("Только для владельца (/admin)", show_alert=True)
+                    return
+                await self._safe_edit(
+                    callback,
+                    "🎓 <b>Обучение ИИ под ваш магазин</b> <code>[TEACH_PROMPT]</code>\n\n"
+                    "<blockquote>Сделайте <b>Reply (Ответить)</b> на это сообщение с любым правилом или напишите команду:\n"
+                    "<code>/teach В наличии только сервер для первоходов</code></blockquote>",
+                    self._build_teach_keyboard(),
                 )
                 await callback.answer()
                 return
             if target == "report":
-                if not self.bridge or not self.bridge.is_admin(uid):
+                if not self.bridge:
+                    await callback.answer("FunPay-модуль сейчас не запущен", show_alert=True)
+                    return
+                if not self.bridge.is_admin(uid):
                     await callback.answer("Сначала привяжитесь: /admin код", show_alert=True)
                     return
-                await callback.message.answer(self.bridge.format_daily_report(hours=24), parse_mode=ParseMode.HTML)
-                await callback.answer()
+                await self._safe_edit(callback, self.bridge.format_daily_report(hours=24), self._build_report_keyboard())
+                await callback.answer("Отчёт обновлён")
                 return
             if target == "memory":
-                await callback.message.answer(self._format_sim_memory_text(uid), parse_mode=ParseMode.HTML)
+                await self._safe_edit(callback, self._format_sim_memory_text(uid), self._build_memory_keyboard(True))
                 await callback.answer()
                 return
             if target == "status":
-                await callback.message.edit_text(
-                    self._format_status_text(uid),
-                    reply_markup=self._build_status_keyboard(),
-                    parse_mode=ParseMode.HTML,
-                )
+                await self._safe_edit(callback, self._format_status_text(uid), self._build_status_keyboard())
                 await callback.answer()
                 return
 
@@ -705,10 +819,10 @@ class TelegramAssistantBot:
                 default_model=self.settings.ai_model,
                 default_sim_delay=self.settings.telegram_sim_delay_seconds,
             )
-            await callback.message.edit_text(
+            await self._safe_edit(
+                callback,
                 self._format_mode_text(uid),
-                reply_markup=self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
-                parse_mode=ParseMode.HTML,
+                self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
             )
             await callback.answer(f"Режим: {_mode_label(state.mode)}")
             return
@@ -726,10 +840,10 @@ class TelegramAssistantBot:
                 default_model=self.settings.ai_model,
                 default_sim_delay=self.settings.telegram_sim_delay_seconds,
             )
-            await callback.message.edit_text(
+            await self._safe_edit(
+                callback,
                 self._format_mode_text(uid),
-                reply_markup=self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
-                parse_mode=ParseMode.HTML,
+                self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
             )
             await callback.answer(f"Задержка: {int(state.sim_delay_seconds)}с")
             return
@@ -742,10 +856,10 @@ class TelegramAssistantBot:
                 default_model=self.settings.ai_model,
                 default_sim_delay=self.settings.telegram_sim_delay_seconds,
             )
-            await callback.message.edit_text(
+            await self._safe_edit(
+                callback,
                 self._format_mode_text(uid),
-                reply_markup=self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
-                parse_mode=ParseMode.HTML,
+                self._build_mode_keyboard(state.mode, state.sim_delay_seconds, state.show_thinking),
             )
             await callback.answer("Мысли ВКЛ" if state.show_thinking else "Мысли ВЫКЛ")
             return
@@ -761,10 +875,10 @@ class TelegramAssistantBot:
                 default_model=self.settings.ai_model,
                 default_sim_delay=self.settings.telegram_sim_delay_seconds,
             )
-            await callback.message.edit_text(
-                f"🧠 <b>Текущая модель:</b> {html.escape(_model_label(state.model))}\n\nВыбери модель:",
-                reply_markup=self._build_model_keyboard(state.model),
-                parse_mode=ParseMode.HTML,
+            await self._safe_edit(
+                callback,
+                f"🧠 <b>Выбор модели нейросети</b>\n\n<blockquote><b>Текущая:</b> {html.escape(_model_label(state.model))}</blockquote>",
+                self._build_model_keyboard(state.model),
             )
             await callback.answer(f"Выбрана: {_model_label(state.model)}")
             return
@@ -772,6 +886,7 @@ class TelegramAssistantBot:
         if data == "reset:memory":
             cnt = self.assistant.store.clear_buyer_memories(f"tg_sim:{uid}")
             await callback.answer(f"Память симулятора очищена ({cnt})", show_alert=True)
+            await self._safe_edit(callback, self._format_sim_memory_text(uid), self._build_memory_keyboard(True))
             return
 
         if data.startswith("rule_del:"):
@@ -788,116 +903,111 @@ class TelegramAssistantBot:
             else:
                 self.assistant.store.delete_memory(rec.id)
                 await callback.answer(f"🗑 Правило #{rec.id} удалено")
-            await callback.message.edit_text(
-                self._format_rules_text(),
-                reply_markup=self._build_rules_keyboard(),
-                parse_mode=ParseMode.HTML,
-            )
+            await self._safe_edit(callback, self._format_rules_text(), self._build_rules_keyboard())
             return
 
-        if data.startswith("fp:") and self.bridge:
+        if data.startswith("fp:"):
+            if not self.bridge:
+                await callback.answer("FunPay-модуль сейчас не запущен", show_alert=True)
+                return
             if not self.bridge.is_admin(uid):
                 await callback.answer("Только для владельца (/admin)", show_alert=True)
                 return
             action = data.split(":", 1)[1]
             if action == "toggle_pause":
                 self.bridge.set_paused(not self.bridge.paused)
-                await callback.message.edit_text(
-                    self._format_fp_text(),
-                    reply_markup=self._build_fp_keyboard(),
-                    parse_mode=ParseMode.HTML,
-                )
+                await self._safe_edit(callback, self._format_fp_text(), self._build_fp_keyboard())
                 await callback.answer("Пауза ВКЛ" if self.bridge.paused else "Автоответы ВКЛ")
                 return
             if action == "toggle_notify":
                 self.bridge.set_notify_enabled(not self.bridge.notify_enabled)
-                await callback.message.edit_text(
-                    self._format_fp_text(),
-                    reply_markup=self._build_fp_keyboard(),
-                    parse_mode=ParseMode.HTML,
-                )
+                await self._safe_edit(callback, self._format_fp_text(), self._build_fp_keyboard())
                 await callback.answer("Уведомления обновлены")
                 return
             if action == "toggle_raise":
                 self.bridge.set_auto_raise_enabled(not self.bridge.auto_raise_enabled)
-                await callback.message.edit_text(
-                    self._format_fp_text(),
-                    reply_markup=self._build_fp_keyboard(),
-                    parse_mode=ParseMode.HTML,
-                )
+                if "Таймер категорий" in (callback.message.text or ""):
+                    await self._safe_edit(callback, self.bridge.format_learned_lots(), self._build_lots_keyboard())
+                else:
+                    await self._safe_edit(callback, self._format_fp_text(), self._build_fp_keyboard())
                 await callback.answer("Авто-поднятие ВКЛ" if self.bridge.auto_raise_enabled else "Авто-поднятие ВЫКЛ")
                 return
+            if action == "toggle_watch":
+                self.bridge.set_lots_watch_enabled(not self.bridge.lots_watch_enabled)
+                await self._safe_edit(callback, self.bridge.format_learned_lots(), self._build_lots_keyboard())
+                await callback.answer("Слежка ВКЛ" if self.bridge.lots_watch_enabled else "Слежка ВЫКЛ")
+                return
             if action == "lots":
-                await callback.message.edit_text(
-                    self.bridge.format_learned_lots(),
-                    reply_markup=self._build_lots_keyboard(),
-                    parse_mode=ParseMode.HTML,
-                )
+                await self._safe_edit(callback, self.bridge.format_learned_lots(), self._build_lots_keyboard())
                 await callback.answer()
                 return
             if action == "raise_lots":
-                try:
-                    raised, skipped = await self.bridge.raise_lots()
-                    if raised:
-                        await callback.answer(f"🚀 Поднято: {', '.join(raised)[:140]}", show_alert=True)
-                    else:
-                        msg = skipped[0] if skipped else "Таймер FunPay ещё не прошёл"
-                        await callback.answer(f"⏳ Пока рано: {msg[:150]}", show_alert=True)
-                except Exception as exc:
-                    await callback.answer(f"Ошибка: {exc}", show_alert=True)
+                raised, skipped = await self.bridge.raise_lots(due_only=False)
+                if raised:
+                    await callback.answer(f"🚀 Поднято: {', '.join(raised)[:140]}", show_alert=True)
+                else:
+                    msg = skipped[0] if skipped else "Таймер FunPay ещё не прошёл"
+                    await callback.answer(f"⏳ Пока рано: {msg[:150]}", show_alert=True)
+                await self._safe_edit(callback, self.bridge.format_learned_lots(), self._build_lots_keyboard())
                 return
             if action == "report":
-                await callback.message.answer(self.bridge.format_daily_report(hours=24), parse_mode=ParseMode.HTML)
+                await self._safe_edit(callback, self.bridge.format_daily_report(hours=24), self._build_report_keyboard())
                 await callback.answer()
                 return
             if action == "teach":
-                await callback.message.answer(
+                await self._safe_edit(
+                    callback,
                     "🎓 <b>Обучение ИИ под ваш магазин</b> <code>[TEACH_PROMPT]</code>\n\n"
-                    "Просто сделайте <b>Reply (Ответить)</b> на это сообщение с любым правилом или ценой/фишкой, либо напишите:\n"
-                    "<code>/teach Бонус за отзыв +10% к заказу</code>",
-                    parse_mode=ParseMode.HTML,
+                    "<blockquote>Сделайте <b>Reply (Ответить)</b> на это сообщение с любым правилом или напишите:\n"
+                    "<code>/teach В наличии только сервер для первоходов</code></blockquote>",
+                    self._build_teach_keyboard(),
                 )
                 await callback.answer()
                 return
             if action == "rules":
-                await callback.message.edit_text(
-                    self._format_rules_text(),
-                    reply_markup=self._build_rules_keyboard(),
-                    parse_mode=ParseMode.HTML,
-                )
+                await self._safe_edit(callback, self._format_rules_text(), self._build_rules_keyboard())
                 await callback.answer()
                 return
             if action == "sync_lots":
-                try:
-                    cnt = await self.bridge.sync_lots()
-                    await callback.answer(f"Изучено лотов и описаний: {cnt}", show_alert=True)
-                    await callback.message.edit_text(
-                        self.bridge.format_learned_lots(),
-                        reply_markup=self._build_lots_keyboard(),
-                        parse_mode=ParseMode.HTML,
-                    )
-                except Exception as exc:
-                    await callback.answer(f"Ошибка: {exc}", show_alert=True)
+                cnt, changes = await self.bridge.sync_lots()
+                note = f"Изучено лотов: {cnt}" + (f" (изменений: {len(changes)})" if changes else "")
+                await callback.answer(note, show_alert=True)
+                await self._safe_edit(callback, self.bridge.format_learned_lots(), self._build_lots_keyboard())
                 return
             if action == "memories":
                 buyers = [
                     b for b in self.assistant.store.list_recent_buyers(10)
                     if b["buyer_key"].startswith("fp_")
                 ]
+                back_kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[
+                        InlineKeyboardButton(text="⬅️ В пульт FunPay", callback_data="nav:fp"),
+                        InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
+                    ]]
+                )
                 if not buyers:
-                    await callback.answer("Память покупателей FunPay пока пуста", show_alert=True)
+                    await self._safe_edit(
+                        callback,
+                        "👥 <b>Память покупателей FunPay</b>\n\n<i>Пока диалогов с покупателями на FunPay не сохранено.</i>",
+                        back_kb,
+                    )
+                    await callback.answer()
                     return
-                lines = ["🧠 <b>Недавние покупатели FunPay и их память:</b>"]
+                lines = ["👥 <b>Недавние покупатели FunPay и их память:</b>\n<blockquote>"]
                 for b in buyers[:6]:
                     mems = self.assistant.store.list_memories(scope="buyer", buyer_key=b["buyer_key"])
                     uname = html.escape(b["username"] or b["buyer_key"])
                     if mems:
                         summary = "; ".join(f"{m.fact_key}: {m.content}" for m in mems[:4])
-                        lines.append(f"\n<b>{uname}</b>: {html.escape(summary)}")
+                        lines.append(f"• <b>{uname}</b>: {html.escape(summary)}")
                     else:
-                        lines.append(f"\n<b>{uname}</b>: (фактов пока нет)")
-                await callback.message.answer("\n".join(lines)[:4000], parse_mode=ParseMode.HTML)
+                        lines.append(f"• <b>{uname}</b>: (фактов пока нет)")
+                lines.append("</blockquote>")
+                await self._safe_edit(callback, "\n".join(lines)[:4000], back_kb)
                 await callback.answer()
+                return
+
+        await callback.answer()
 
     async def _send_reply(self, bot: Bot, chat_id: int, text: str) -> None:
         for chunk in _split_telegram_text(text):
@@ -1047,8 +1157,19 @@ class TelegramAssistantBot:
     async def _try_handle_quick_button(self, message: Message) -> bool:
         """Dispatch persistent bottom reply-keyboard buttons without sending them to the AI."""
         text = (message.text or "").strip()
+        if text == "🏠 Меню" and message.from_user:
+            name = message.from_user.first_name or message.from_user.username or "друг"
+            await message.answer(
+                self._format_home_text(message.from_user.id, name),
+                reply_markup=self._build_home_keyboard(),
+                parse_mode=ParseMode.HTML,
+            )
+            return True
         if text == "🛒 Пульт FunPay":
             await self.cmd_fp(message)
+            return True
+        if text == "📦 Лоты и таймер":
+            await self.cmd_lots(message)
             return True
         if text == "🎭 Режимы ИИ":
             await self.cmd_mode(message)
@@ -1062,7 +1183,7 @@ class TelegramAssistantBot:
         if text == "📊 Отчёт 24ч":
             await self.cmd_report(message)
             return True
-        if text == "⚙️ Статус и модель":
+        if text in ("⚙️ Статус", "⚙️ Статус и модель"):
             await self.cmd_status(message)
             return True
         return False

@@ -280,3 +280,105 @@ def test_deep_lot_sync_catalog_fallback_human_flag_and_raise(tmp_path: Path):
         assert fp_bot.raised_cats == [10]
     finally:
         store.close()
+
+
+def test_exact_timing_raise_scheduler_lot_watcher_and_safe_tg_menu(tmp_path: Path):
+    from aiogram.exceptions import TelegramBadRequest
+    from src.shop_sync import (
+        format_raise_schedule_lines,
+        raise_profile_categories,
+        sync_and_watch_lots,
+    )
+
+    class _FakeStorage:
+        async def get_categories(self):
+            return [
+                SimpleNamespace(
+                    id=20,
+                    name="Rust",
+                    subcategories=[SimpleNamespace(type="offer", id=201, name="Услуги")],
+                )
+            ]
+
+        async def get_subcategory(self, otype, sub_id):
+            return SimpleNamespace(type=otype, id=sub_id, name="Услуги")
+
+    class _TimedFpBot:
+        def __init__(self) -> None:
+            self.initialized = True
+            self.userid = 100
+            self.username = "NFDOJFDSFI"
+            self.storage = _FakeStorage()
+            self.price = 150.0
+            self.calls = 0
+
+        async def get_profile_page(self, uid: int):
+            offer = SimpleNamespace(
+                id=777,
+                title="Первоход сопровождение",
+                price=SimpleNamespace(value=self.price, character="₽", raw_source=""),
+                auto_delivery=False,
+            )
+            return SimpleNamespace(offers={"offer": {201: [offer]}})
+
+        async def get_offer_page(self, offer_id: int):
+            return SimpleNamespace(auto_delivery=False, fields={"Сервер": "Только первоходы"})
+
+        async def raise_offers(self, cat_id: int):
+            self.calls += 1
+            return SimpleNamespace(error=False, msg="Поднято", wait=7200, unlock_at="")
+
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+    fp_bot = _TimedFpBot()
+    catalog_path = settings.shop_knowledge_path.parent / "lots_catalog.md"
+
+    try:
+        cnt1, ch1 = asyncio.run(sync_and_watch_lots(fp_bot, catalog_path, store))  # type: ignore[arg-type]
+        assert cnt1 == 1 and ch1 == []
+
+        # Simulate price change -> watcher must report delta immediately
+        fp_bot.price = 250.0
+        cnt2, ch2 = asyncio.run(sync_and_watch_lots(fp_bot, catalog_path, store))  # type: ignore[arg-type]
+        assert cnt2 == 1
+        assert len(ch2) == 1 and "Обновлён лот" in ch2[0]
+
+        # First due raise succeeds & schedules 7200s wait; immediate due_only retry skips!
+        raised1, _ = asyncio.run(raise_profile_categories(fp_bot, store, due_only=True))  # type: ignore[arg-type]
+        assert raised1 == ["Rust"]
+        assert fp_bot.calls == 1
+
+        raised2, skipped2 = asyncio.run(raise_profile_categories(fp_bot, store, due_only=True))  # type: ignore[arg-type]
+        assert raised2 == []
+        assert fp_bot.calls == 1
+        assert any("Rust" in s for s in skipped2)
+        sched_lines = format_raise_schedule_lines(store)
+        assert any("Rust" in line and "через" in line for line in sched_lines)
+
+        # Safe edit ignores `message is not modified` and handles nav:teach cleanly without bridge
+        tg_bot = TelegramAssistantBot(settings, FunPayAIAssistant(settings, store, _CaptureAIClient([])))  # type: ignore[arg-type]
+        edited: list[str] = []
+        answered: list[str] = []
+
+        class _NotModifiedMsg:
+            text = "same"
+
+            async def edit_text(self, text: str, **kwargs) -> None:
+                if text.startswith("same"):
+                    raise TelegramBadRequest(method=None, message="Bad Request: message is not modified")  # type: ignore[arg-type]
+                edited.append(text)
+
+            async def answer(self, text: str, **kwargs) -> None:
+                answered.append(text)
+
+        cb_not_mod = SimpleNamespace(
+            from_user=SimpleNamespace(id=555, first_name="Vasya", username="v"),
+            data="nav:teach",
+            message=_NotModifiedMsg(),
+            answer=lambda *a, **kw: asyncio.sleep(0),
+        )
+        asyncio.run(tg_bot._safe_edit(cb_not_mod, "same text"))  # type: ignore[arg-type]
+        asyncio.run(tg_bot.on_callback(cb_not_mod))  # type: ignore[arg-type]
+        assert any("[TEACH_PROMPT]" in t for t in edited)
+    finally:
+        store.close()

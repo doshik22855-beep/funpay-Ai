@@ -126,7 +126,7 @@ async def sync_profile_lots(
     store: MemoryStore | None = None,
     *,
     fetch_details: bool = True,
-    max_detail_offers: int = 40,
+    max_detail_offers: int = 80,
 ) -> int:
     """Fetch active lots + full offer descriptions/servers from profile and persist to file + DB."""
     if not bot.initialized:

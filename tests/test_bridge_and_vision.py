@@ -189,3 +189,94 @@ def test_daily_stats_and_report_formatting(tmp_path: Path):
         assert "SQLite" in report
     finally:
         store.close()
+
+
+def test_deep_lot_sync_catalog_fallback_human_flag_and_raise(tmp_path: Path):
+    from src.shop_sync import (
+        LOTS_CATALOG_SETTING_KEY,
+        LOTS_COUNT_SETTING_KEY,
+        raise_profile_categories,
+        sync_profile_lots,
+    )
+
+    class _FakeStorage:
+        async def get_categories(self):
+            return [
+                SimpleNamespace(
+                    id=10,
+                    name="Minecraft",
+                    subcategories=[SimpleNamespace(type="offer", id=101, name="Сопровождение")],
+                )
+            ]
+
+        async def get_subcategory(self, otype, sub_id):
+            return SimpleNamespace(type=otype, id=sub_id, name="Сопровождение")
+
+    class _FakeRichFpBot:
+        def __init__(self) -> None:
+            self.initialized = True
+            self.userid = 7662904
+            self.username = "NFDOJFDSFI"
+            self.storage = _FakeStorage()
+            self.raised_cats: list[int] = []
+
+        async def get_profile_page(self, uid: int):
+            offer = SimpleNamespace(
+                id=55511,
+                title="Сопровождение на сервере",
+                price=SimpleNamespace(value=150.0, character="₽", raw_source=""),
+                auto_delivery=False,
+            )
+            return SimpleNamespace(offers={"offer": {101: [offer]}})
+
+        async def get_offer_page(self, offer_id: int):
+            return SimpleNamespace(
+                auto_delivery=False,
+                fields={
+                    "Сервер": "Только для первоходов",
+                    "Подробное описание": "Без VIP и бывалых, помощь новичкам.",
+                },
+            )
+
+        async def raise_offers(self, cat_id: int):
+            self.raised_cats.append(cat_id)
+
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+    fp_bot = _FakeRichFpBot()
+    catalog_path = settings.shop_knowledge_path.parent / "lots_catalog.md"
+
+    try:
+        cnt = asyncio.run(sync_profile_lots(fp_bot, catalog_path, store=store))  # type: ignore[arg-type]
+        assert cnt == 1
+        md = catalog_path.read_text(encoding="utf-8")
+        assert "Только для первоходов" in md
+        assert "Без VIP и бывалых" in md
+        assert store.get_setting(LOTS_CATALOG_SETTING_KEY) == md
+        assert store.get_setting(LOTS_COUNT_SETTING_KEY) == "1"
+
+        # Remove file to verify DB catalog fallback works for simulator & container restarts
+        catalog_path.unlink()
+        ai = _CaptureAIClient([
+            "Нет, у меня только сервер для первоходов, для бывалых и VIP нет. Могу передать запрос продавцу.",
+            '{"operations":[]}',
+        ])
+        assistant = FunPayAIAssistant(settings, store, ai)  # type: ignore[arg-type]
+        out = asyncio.run(
+            assistant.handle_buyer_message(
+                buyer_key="fp_user:123",
+                chat_id="999",
+                buyer_name="Gamer",
+                user_text="Сделай скидку, а для бывалых подойдёт?",
+            )
+        )
+        assert out.needs_human is True
+        sys_msg = ai.calls[0][0]["content"]
+        assert "Только для первоходов" in sys_msg
+
+        raised, skipped = asyncio.run(raise_profile_categories(fp_bot, store))  # type: ignore[arg-type]
+        assert raised == ["Minecraft"]
+        assert skipped == []
+        assert fp_bot.raised_cats == [10]
+    finally:
+        store.close()

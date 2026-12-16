@@ -12,6 +12,7 @@ from src.config import Settings
 from src.memory_engine import SmartMemoryEngine
 from src.memory_store import MemoryStore
 from src.prompts import SELLER_SYSTEM_PROMPT
+from src.shop_sync import LOTS_CATALOG_SETTING_KEY
 from src.text_sanitizer import sanitize_for_funpay
 
 logger = logging.getLogger(__name__)
@@ -27,20 +28,55 @@ class ReplyOutcome:
     recalled_buyer_count: int
     recalled_global_count: int
     reasoning: str = ""
+    needs_human: bool = False
 
 
-def _load_shop_knowledge(path: Path) -> str:
+_HUMAN_ATTN_RE = (
+    "скидк",
+    "торг",
+    "дешев",
+    "возврат",
+    "верни деньги",
+    "манибек",
+    "жалоб",
+    "арбитраж",
+    "позови продав",
+    "живого продав",
+    "позови админ",
+    "передал продав",
+    "передам продав",
+    "передам ваш запрос",
+)
+
+
+def _detect_needs_human(user_text: str, reply_text: str) -> bool:
+    combined = f"{user_text}\n{reply_text}".lower()
+    return any(marker in combined for marker in _HUMAN_ATTN_RE)
+
+
+def _load_shop_knowledge(path: Path, store: MemoryStore | None = None) -> str:
     chunks: list[str] = []
-    for candidate in (path, path.parent / "lots_catalog.md"):
-        if not candidate.exists():
-            continue
+    if path.exists():
         try:
-            text = candidate.read_text(encoding="utf-8").strip()
+            text = path.read_text(encoding="utf-8").strip()
             if text:
                 chunks.append(text)
         except Exception as exc:
-            logger.warning("Failed to read shop knowledge %s: %s", candidate, exc)
-    return "\n\n".join(chunks)[:9000]
+            logger.warning("Failed to read shop knowledge %s: %s", path, exc)
+
+    lots_path = path.parent / "lots_catalog.md"
+    lots_text = ""
+    if lots_path.exists():
+        try:
+            lots_text = lots_path.read_text(encoding="utf-8").strip()
+        except Exception as exc:
+            logger.warning("Failed to read lots catalog %s: %s", lots_path, exc)
+    if not lots_text and store is not None:
+        lots_text = store.get_setting(LOTS_CATALOG_SETTING_KEY, "").strip()
+    if lots_text:
+        chunks.append(lots_text)
+
+    return "\n\n".join(chunks)[:18000]
 
 
 class FunPayAIAssistant:
@@ -67,7 +103,7 @@ class FunPayAIAssistant:
     ) -> str:
         parts = [SELLER_SYSTEM_PROMPT]
 
-        knowledge = _load_shop_knowledge(self.settings.shop_knowledge_path)
+        knowledge = _load_shop_knowledge(self.settings.shop_knowledge_path, store=self.store)
         if knowledge:
             parts.append(f"=== База знаний магазина ===\n{knowledge}")
 
@@ -188,4 +224,5 @@ class FunPayAIAssistant:
             recalled_buyer_count=len(retrieved.buyer_memories),
             recalled_global_count=len(retrieved.global_memories),
             reasoning=ai_reply.reasoning,
+            needs_human=_detect_needs_human(effective_text, reply_text),
         )

@@ -22,7 +22,11 @@ from funpaybotengine.types import CurrentlyViewingOfferInfo, Message
 from src.assistant import FunPayAIAssistant
 from src.config import Settings
 from src.image_utils import MAX_IMAGE_BYTES, bytes_to_data_url
-from src.shop_sync import sync_profile_lots
+from src.shop_sync import (
+    fetch_offer_details_summary,
+    raise_profile_categories,
+    sync_profile_lots,
+)
 from src.text_sanitizer import sanitize_for_funpay
 
 if TYPE_CHECKING:
@@ -70,6 +74,7 @@ class FunPayBotRunner:
         self._sales_buyer_ids: set[int] = set()
         self._sales_buyer_usernames: set[str] = set()
         self._last_counterparties_sync: float = 0.0
+        self._offer_details_cache: dict[int, tuple[float, list[str]]] = {}
 
     def _get_lock(self, chat_key: str) -> asyncio.Lock:
         lock = self._chat_locks.get(chat_key)
@@ -117,7 +122,19 @@ class FunPayBotRunner:
         try:
             info = await bot.get_currently_viewing_offer(user_id=sender_id)
             if isinstance(info, CurrentlyViewingOfferInfo) and info.title:
-                return f"Покупатель сейчас просматривает лот #{info.id}: {info.title}"
+                base = f"Покупатель сейчас смотрит лот #{info.id}: {info.title}"
+                offer_id = getattr(info, "id", None)
+                if isinstance(offer_id, int):
+                    now = time.time()
+                    cached = self._offer_details_cache.get(offer_id)
+                    if cached and (now - cached[0]) < 600:
+                        details = cached[1]
+                    else:
+                        details = await fetch_offer_details_summary(bot, offer_id)
+                        self._offer_details_cache[offer_id] = (now, details)
+                    if details:
+                        base += "\nХарактеристики и описание этого лота:\n- " + "\n- ".join(details[:6])
+                return base
         except Exception as exc:
             logger.debug("Failed to fetch currently viewing offer for %s: %s", sender_id, exc)
         return None
@@ -230,6 +247,7 @@ class FunPayBotRunner:
             order_id = str(getattr(preview, "id", ""))
             cp = getattr(preview, "counterparty", None)
             buyer_name = str(getattr(cp, "username", "") or "Покупатель")
+            buyer_id = getattr(cp, "id", None)
             title = str(getattr(preview, "title", "") or "")
             total = getattr(preview, "total", None)
             total_val = getattr(total, "value", None)
@@ -245,6 +263,17 @@ class FunPayBotRunner:
                     total_value=total_float,
                     currency=total_char,
                 )
+                if buyer_id is not None:
+                    bkey = f"fp_user:{int(buyer_id)}"
+                    self.assistant.store.upsert_buyer(bkey, username=buyer_name, user_id=int(buyer_id))
+                    self.assistant.store.add_memory(
+                        scope="buyer",
+                        buyer_key=bkey,
+                        fact_key=f"order_{order_id}",
+                        content=f"Купил «{title}» (заказ #{order_id}, сумма {total_text})",
+                        tags=["заказ", "покупка"],
+                        importance=5,
+                    )
 
             if self.bridge:
                 await self.bridge.notify_new_sale(
@@ -362,6 +391,7 @@ class FunPayBotRunner:
                         ai_reply=f"[DRY_RUN] {final_text}",
                         images=downloaded_images,
                         lot_context=lot_context,
+                        needs_human=outcome.needs_human,
                     )
                 return
 
@@ -384,6 +414,7 @@ class FunPayBotRunner:
                         ai_reply=final_text,
                         images=downloaded_images,
                         lot_context=lot_context,
+                        needs_human=outcome.needs_human,
                     )
             except Exception as exc:
                 logger.exception("Failed to send FunPay message to chat %s: %s", chat_key, exc)
@@ -471,8 +502,8 @@ class FunPayBotRunner:
 
         catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
         try:
-            count = await sync_profile_lots(bot, catalog_path)
-            logger.info("Синхронизировано активных лотов с профиля в %s: %d", catalog_path, count)
+            count = await sync_profile_lots(bot, catalog_path, store=self.assistant.store)
+            logger.info("Синхронизировано и изучено лотов профиля в %s: %d", catalog_path, count)
         except Exception as exc:
             logger.warning("Не удалось автоматически загрузить лоты профиля: %s", exc)
 
@@ -483,12 +514,25 @@ class FunPayBotRunner:
             while True:
                 await asyncio.sleep(6 * 3600)
                 try:
-                    cnt = await sync_profile_lots(bot, catalog_path)
+                    cnt = await sync_profile_lots(bot, catalog_path, store=self.assistant.store)
                     logger.info("Плановое обновление лотов профиля: %d", cnt)
                 except Exception as exc:
                     logger.debug("Periodic lots sync skipped: %s", exc)
 
+        async def _periodic_auto_raise() -> None:
+            while True:
+                await asyncio.sleep(35 * 60)
+                if not self.bridge or not self.bridge.auto_raise_enabled:
+                    continue
+                try:
+                    raised, _ = await raise_profile_categories(bot, self.assistant.store)
+                    if raised:
+                        logger.info("Авто-поднятие лотов: %s", ", ".join(raised))
+                except Exception as exc:
+                    logger.debug("Auto-raise tick failed: %s", exc)
+
         sync_task = asyncio.create_task(_periodic_lots_sync())
+        raise_task = asyncio.create_task(_periodic_auto_raise())
 
         router = Router(name="ai_assistant_router")
         router.on_new_message(
@@ -509,6 +553,7 @@ class FunPayBotRunner:
             await bot.listen_events(dp, config=runner_cfg)
         finally:
             sync_task.cancel()
+            raise_task.cancel()
             for batch in list(self._batches.values()):
                 if batch.timer_task and not batch.timer_task.done():
                     batch.timer_task.cancel()

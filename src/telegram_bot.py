@@ -288,22 +288,40 @@ class TelegramAssistantBot:
         notify_btn = (
             "🔔 Уведомления: ВКЛ" if self.bridge.notify_enabled else "🔕 Уведомления: ВЫКЛ"
         )
+        raise_btn = (
+            "⬆️ Авто-поднятие: ВКЛ" if self.bridge.auto_raise_enabled else "⬆️ Авто-поднятие: ВЫКЛ"
+        )
         return InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text=pause_btn, callback_data="fp:toggle_pause")],
                 [
                     InlineKeyboardButton(text=notify_btn, callback_data="fp:toggle_notify"),
-                    InlineKeyboardButton(text="🔄 Обновить лоты", callback_data="fp:sync_lots"),
+                    InlineKeyboardButton(text=raise_btn, callback_data="fp:toggle_raise"),
+                ],
+                [
+                    InlineKeyboardButton(text="📦 Изученные лоты", callback_data="fp:lots"),
+                    InlineKeyboardButton(text="🔄 Изучить заново", callback_data="fp:sync_lots"),
+                ],
+                [
+                    InlineKeyboardButton(text="🚀 Поднять лоты", callback_data="fp:raise_lots"),
+                    InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="fp:report"),
                 ],
                 [
                     InlineKeyboardButton(text="🎓 Обучить ИИ", callback_data="fp:teach"),
                     InlineKeyboardButton(text="📜 Правила ИИ", callback_data="fp:rules"),
                 ],
                 [
-                    InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="fp:report"),
                     InlineKeyboardButton(text="🧠 Память FunPay", callback_data="fp:memories"),
+                    InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home"),
                 ],
-                [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home")],
+            ]
+        )
+
+    def _build_lots_keyboard(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 Изучить лоты заново", callback_data="fp:sync_lots")],
+                [InlineKeyboardButton(text="⬅️ В пульт FunPay", callback_data="nav:fp")],
             ]
         )
 
@@ -312,12 +330,16 @@ class TelegramAssistantBot:
         auto_status = "⏸ НА ПАУЗЕ (только уведомления)" if self.bridge.paused else "✅ ВКЛЮЧЕНЫ"
         fp_conn = "🟢 Подключён" if self.bridge.fp_ready else "🔴 Не запущен"
         notify_status = "🔔 ВКЛ" if self.bridge.notify_enabled else "🔕 ВЫКЛ"
+        raise_status = "⬆️ ВКЛ (раз в 35 мин)" if self.bridge.auto_raise_enabled else "⏹ ВЫКЛ"
+        lots_count = self.assistant.store.get_setting("lots_catalog_count", "0") or "0"
         return (
             "🛒 <b>Пульт реального FunPay</b>\n\n"
             "<blockquote>"
             f"📡 <b>Статус:</b> {fp_conn}\n"
             f"🤖 <b>Автоответы ИИ:</b> {auto_status}\n"
-            f"📩 <b>Уведомления в ТГ:</b> {notify_status}"
+            f"📩 <b>Уведомления в ТГ:</b> {notify_status}\n"
+            f"📦 <b>Изучено лотов ИИ:</b> {lots_count}\n"
+            f"🚀 <b>Авто-поднятие лотов:</b> {raise_status}"
             "</blockquote>\n\n"
             "💡 <i>Чтобы ответить покупателю на FunPay вручную, сделайте Reply на его уведомление в Telegram.</i>"
         )
@@ -359,6 +381,34 @@ class TelegramAssistantBot:
             reply_markup=self._build_fp_keyboard(),
             parse_mode=ParseMode.HTML,
         )
+
+    async def cmd_lots(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        if not self.bridge or not self.bridge.is_admin(message.from_user.id):
+            await message.answer("🔒 Доступ только для владельца (/admin).")
+            return
+        await message.answer(
+            self.bridge.format_learned_lots(),
+            reply_markup=self._build_lots_keyboard(),
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_raise(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        if not self.bridge or not self.bridge.is_admin(message.from_user.id):
+            await message.answer("🔒 Доступ только для владельца (/admin).")
+            return
+        try:
+            raised, skipped = await self.bridge.raise_lots()
+            lines = ["🚀 <b>Поднятие лотов FunPay</b>"]
+            lines.append(f"✅ Поднято: {', '.join(raised) if raised else 'пока ничего (на таймере)'}")
+            if skipped:
+                lines.append(f"⏳ Ожидание/лимит: {html.escape('; '.join(skipped[:5]))}")
+            await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+        except Exception as exc:
+            await message.answer(f"❌ Не удалось поднять лоты: {exc}")
 
     async def cmd_report(self, message: Message) -> None:
         if not message.from_user:
@@ -768,6 +818,34 @@ class TelegramAssistantBot:
                 )
                 await callback.answer("Уведомления обновлены")
                 return
+            if action == "toggle_raise":
+                self.bridge.set_auto_raise_enabled(not self.bridge.auto_raise_enabled)
+                await callback.message.edit_text(
+                    self._format_fp_text(),
+                    reply_markup=self._build_fp_keyboard(),
+                    parse_mode=ParseMode.HTML,
+                )
+                await callback.answer("Авто-поднятие ВКЛ" if self.bridge.auto_raise_enabled else "Авто-поднятие ВЫКЛ")
+                return
+            if action == "lots":
+                await callback.message.edit_text(
+                    self.bridge.format_learned_lots(),
+                    reply_markup=self._build_lots_keyboard(),
+                    parse_mode=ParseMode.HTML,
+                )
+                await callback.answer()
+                return
+            if action == "raise_lots":
+                try:
+                    raised, skipped = await self.bridge.raise_lots()
+                    if raised:
+                        await callback.answer(f"🚀 Поднято: {', '.join(raised)[:140]}", show_alert=True)
+                    else:
+                        msg = skipped[0] if skipped else "Таймер FunPay ещё не прошёл"
+                        await callback.answer(f"⏳ Пока рано: {msg[:150]}", show_alert=True)
+                except Exception as exc:
+                    await callback.answer(f"Ошибка: {exc}", show_alert=True)
+                return
             if action == "report":
                 await callback.message.answer(self.bridge.format_daily_report(hours=24), parse_mode=ParseMode.HTML)
                 await callback.answer()
@@ -792,7 +870,12 @@ class TelegramAssistantBot:
             if action == "sync_lots":
                 try:
                     cnt = await self.bridge.sync_lots()
-                    await callback.answer(f"Синхронизировано лотов: {cnt}", show_alert=True)
+                    await callback.answer(f"Изучено лотов и описаний: {cnt}", show_alert=True)
+                    await callback.message.edit_text(
+                        self.bridge.format_learned_lots(),
+                        reply_markup=self._build_lots_keyboard(),
+                        parse_mode=ParseMode.HTML,
+                    )
                 except Exception as exc:
                     await callback.answer(f"Ошибка: {exc}", show_alert=True)
                 return
@@ -1050,6 +1133,8 @@ class TelegramAssistantBot:
         router.message.register(self.cmd_reset, Command("reset"))
         router.message.register(self.cmd_admin, Command("admin"))
         router.message.register(self.cmd_fp, Command("fp"))
+        router.message.register(self.cmd_lots, Command("lots"))
+        router.message.register(self.cmd_raise, Command("raise"))
         router.message.register(self.cmd_report, Command("report"))
         router.message.register(self.cmd_teach, Command("teach"))
         router.message.register(self.cmd_rules, Command("rules"))
@@ -1075,6 +1160,8 @@ class TelegramAssistantBot:
                 BotCommand(command="mode", description="🎭 Режим и FunPay-симулятор"),
                 BotCommand(command="model", description="🧠 Выбрать модель ИИ"),
                 BotCommand(command="fp", description="🛒 Панель управления FunPay"),
+                BotCommand(command="lots", description="📦 Лоты и описания в памяти ИИ"),
+                BotCommand(command="raise", description="🚀 Поднять лоты на FunPay"),
                 BotCommand(command="teach", description="🎓 Обучить ИИ своему правилу"),
                 BotCommand(command="rules", description="📜 Список правил обучения"),
                 BotCommand(command="report", description="📊 Сводка FunPay за 24 часа"),

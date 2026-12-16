@@ -13,7 +13,12 @@ from aiogram.types import BufferedInputFile
 
 from src.config import Settings
 from src.memory_store import MemoryStore
-from src.shop_sync import sync_profile_lots
+from src.shop_sync import (
+    LOTS_CATALOG_SETTING_KEY,
+    LOTS_COUNT_SETTING_KEY,
+    raise_profile_categories,
+    sync_profile_lots,
+)
 from src.text_sanitizer import sanitize_for_funpay
 
 if TYPE_CHECKING:
@@ -78,6 +83,13 @@ class FunPayTelegramBridge:
     def set_notify_enabled(self, enabled: bool) -> None:
         self.store.set_setting("fp_notify", "1" if enabled else "0")
 
+    @property
+    def auto_raise_enabled(self) -> bool:
+        return self.store.get_setting("fp_auto_raise", "0") == "1"
+
+    def set_auto_raise_enabled(self, enabled: bool) -> None:
+        self.store.set_setting("fp_auto_raise", "1" if enabled else "0")
+
     async def notify_buyer_message(
         self,
         *,
@@ -87,6 +99,7 @@ class FunPayTelegramBridge:
         ai_reply: str | None,
         images: list[tuple[bytes, str]] | None = None,
         lot_context: str | None = None,
+        needs_human: bool = False,
     ) -> None:
         if not self._tg_bot or not self.admin_id or not self.notify_enabled:
             return
@@ -94,8 +107,10 @@ class FunPayTelegramBridge:
         lines = [
             f"<b>💬 FunPay</b> · <b>{html.escape(buyer_name)}</b> <code>[FP#{html.escape(chat_id)}]</code>",
         ]
+        if needs_human:
+            lines.append("🚨 <b>НУЖЕН ПРОДАВЕЦ</b> — клиент просит скидку, возврат или админа!")
         if lot_context:
-            lines.append(f"📦 <i>{html.escape(lot_context)}</i>")
+            lines.append(f"📦 <i>{html.escape(lot_context[:400])}</i>")
         if user_text:
             lines.append(f"👤: {html.escape(user_text[:1000])}")
         if ai_reply:
@@ -173,7 +188,38 @@ class FunPayTelegramBridge:
         if self._fp_bot is None:
             raise RuntimeError("FunPay-бот сейчас не подключён.")
         catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
-        return await sync_profile_lots(self._fp_bot, catalog_path)
+        return await sync_profile_lots(self._fp_bot, catalog_path, store=self.store)
+
+    async def raise_lots(self) -> tuple[list[str], list[str]]:
+        if self._fp_bot is None:
+            raise RuntimeError("FunPay-бот сейчас не подключён.")
+        return await raise_profile_categories(self._fp_bot, self.store)
+
+    def format_learned_lots(self) -> str:
+        catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
+        text = self.store.get_setting(LOTS_CATALOG_SETTING_KEY, "").strip()
+        if not text and catalog_path.exists():
+            try:
+                text = catalog_path.read_text(encoding="utf-8").strip()
+            except Exception:
+                text = ""
+        if not text:
+            return (
+                "📦 <b>Изученные лоты FunPay</b>\n\n"
+                "Каталог ещё не загружен. Нажмите <b>🔄 Изучить лоты сейчас</b>, чтобы ИИ прочитал все карточки, цены и серверы."
+            )
+
+        count = self.store.get_setting(LOTS_COUNT_SETTING_KEY, "")
+        bullet_lines = [
+            line.strip()
+            for line in text.splitlines()
+            if line.strip().startswith(("## ", "- [#", "• "))
+        ]
+        preview = "\n".join(bullet_lines[:35])
+        if len(bullet_lines) > 35:
+            preview += f"\n… и ещё {len(bullet_lines) - 35} строк(и) в полном каталоге"
+        header = f"📦 <b>Изученные лоты в памяти ИИ</b>" + (f" ({count} шт.)" if count else "")
+        return f"{header}\n\n<blockquote>{html.escape(preview[:3400])}</blockquote>"
 
     def format_daily_report(self, hours: int = 24) -> str:
         stats = self.store.get_period_stats(hours=hours)

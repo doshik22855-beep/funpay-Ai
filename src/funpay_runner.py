@@ -20,6 +20,11 @@ from funpaybotengine.runner.config import RunnerConfig
 from funpaybotengine.types import CurrentlyViewingOfferInfo, Message
 
 from src.assistant import FunPayAIAssistant
+from src.bridge import (
+    HUMAN_TAKEOVER_SECONDS,
+    get_chat_takeover_remaining,
+    set_chat_human_takeover,
+)
 from src.config import Settings
 from src.image_utils import MAX_IMAGE_BYTES, bytes_to_data_url
 from src.shop_sync import (
@@ -77,6 +82,13 @@ class FunPayBotRunner:
         self._sales_buyer_usernames: set[str] = set()
         self._last_counterparties_sync: float = 0.0
         self._offer_details_cache: dict[int, tuple[float, list[str]]] = {}
+        if bridge is not None:
+            bridge.register_batch_canceller(self.cancel_chat_batch)
+
+    def cancel_chat_batch(self, chat_key: str) -> None:
+        batch = self._batches.pop(str(chat_key), None)
+        if batch and batch.timer_task and not batch.timer_task.done():
+            batch.timer_task.cancel()
 
     def _get_lock(self, chat_key: str) -> asyncio.Lock:
         lock = self._chat_locks.get(chat_key)
@@ -117,6 +129,32 @@ class FunPayBotRunner:
         if sender_id is not None and bot.initialized and sender_id == bot.userid:
             return True
         return False
+
+    async def _handle_owner_manual_message(self, message: Message, msg_text: str) -> None:
+        """Silence AI for this chat when the owner manually types a reply on FunPay."""
+        chat_id = message.chat_identifier
+        if chat_id is None:
+            return
+        chat_key = str(chat_id)
+        self.cancel_chat_batch(chat_key)
+        set_chat_human_takeover(self.assistant.store, chat_key, seconds=HUMAN_TAKEOVER_SECONDS)
+        logger.info(
+            "Владелец сам ответил в чате %s — ИИ переведён в тишину на %d мин",
+            chat_key,
+            HUMAN_TAKEOVER_SECONDS // 60,
+        )
+        if msg_text:
+            for buyer in self.assistant.store.list_recent_buyers(50):
+                if buyer.get("last_chat_id") == chat_key:
+                    self.assistant.store.add_message(
+                        buyer_key=buyer["buyer_key"],
+                        chat_id=chat_key,
+                        role="assistant",
+                        text=msg_text,
+                        sender_name="Продавец",
+                        funpay_msg_id=message.id,
+                    )
+                    break
 
     async def _fetch_lot_context(self, bot: Bot, sender_id: int | None) -> str | None:
         if sender_id is None:
@@ -328,7 +366,9 @@ class FunPayBotRunner:
                 (combined_text or "[скриншот]").replace("\n", " | "),
             )
 
-            if self.bridge and self.bridge.paused:
+            paused = bool(self.bridge and self.bridge.paused)
+            takeover_rem = get_chat_takeover_remaining(self.assistant.store, chat_key)
+            if paused or takeover_rem > 0:
                 self.assistant.store.upsert_buyer(
                     buyer_key,
                     username=buyer_name,
@@ -343,13 +383,21 @@ class FunPayBotRunner:
                     sender_name=buyer_name,
                     funpay_msg_id=msg_ids[0] if msg_ids else None,
                 )
-                await self.bridge.notify_buyer_message(
-                    chat_id=chat_key,
-                    buyer_name=buyer_name,
-                    user_text=combined_text or "[Скриншот]",
-                    ai_reply=None,
-                    images=downloaded_images,
-                    lot_context=lot_context,
+                if self.bridge:
+                    await self.bridge.notify_buyer_message(
+                        chat_id=chat_key,
+                        buyer_name=buyer_name,
+                        user_text=combined_text or "[Скриншот]",
+                        ai_reply=None,
+                        images=downloaded_images,
+                        lot_context=lot_context,
+                        takeover_remaining_sec=takeover_rem,
+                    )
+                logger.info(
+                    "Skip AI reply for chat %s (paused=%s, takeover=%.0fs)",
+                    chat_key,
+                    paused,
+                    takeover_rem,
                 )
                 return
 
@@ -443,7 +491,10 @@ class FunPayBotRunner:
             return
 
         sender_id, sender_username = await self._resolve_sender(bot, message)
-        if await self._is_from_self(bot, message, sender_id):
+        if await bot.storage.is_message_sent_by_bot(message.id):
+            return
+        if sender_id is not None and bot.initialized and sender_id == bot.userid:
+            await self._handle_owner_manual_message(message, msg_text)
             return
 
         await self._refresh_counterparties(bot)

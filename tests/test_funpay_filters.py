@@ -95,3 +95,110 @@ def test_skips_other_ai_bot_prefixed_messages(tmp_path: Path):
         asyncio.run(_run())
     finally:
         store.close()
+
+
+def test_silences_ai_when_owner_replies_on_site_or_via_telegram(tmp_path: Path):
+    from src.bridge import FunPayTelegramBridge, get_chat_takeover_remaining
+
+    settings = _make_settings(tmp_path)
+    store = MemoryStore(settings.memory_db_path)
+
+    class _CountingAI:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, **kwargs):
+            self.calls += 1
+            return AIResponse(text="ответ от ии", model="fake")
+
+    ai = _CountingAI()
+
+    async def _run():
+        bridge = FunPayTelegramBridge(settings, store)
+        runner = FunPayBotRunner(
+            settings,
+            FunPayAIAssistant(settings, store, ai),  # type: ignore[arg-type]
+            bridge=bridge,
+        )
+        runner._last_counterparties_sync = 9e18  # skip network counterparty fetch
+
+        class _FakeStorage:
+            async def is_message_sent_by_bot(self, msg_id: int) -> bool:
+                return False
+
+        async def _get_viewing(user_id: int):
+            return None
+
+        sent_to_fp: list[tuple[object, str]] = []
+
+        async def _send_msg(chat_id, text=None, **kwargs):
+            sent_to_fp.append((chat_id, text))
+            return SimpleNamespace(id=9001)
+
+        fake_bot = SimpleNamespace(
+            storage=_FakeStorage(),
+            initialized=True,
+            userid=999,
+            get_currently_viewing_offer=_get_viewing,
+            send_message=_send_msg,
+        )
+        bridge.attach_funpay_bot(fake_bot)  # type: ignore[arg-type]
+
+        # 1. Buyer sends a message -> batch timer starts
+        buyer_msg = SimpleNamespace(
+            id=101,
+            chat_id=55555,
+            chat_name="users-999-222",
+            chat_identifier=55555,
+            sender_id=222,
+            sender_username="buyer1",
+            text="ку, ты тут?",
+            image_url=None,
+        )
+        await runner.on_new_message(SimpleNamespace(message=buyer_msg), fake_bot)  # type: ignore[arg-type]
+        assert "55555" in runner._batches
+
+        # 2. Owner replies directly on FunPay site BEFORE AI debounce finishes
+        owner_msg = SimpleNamespace(
+            id=102,
+            chat_id=55555,
+            chat_name="users-999-222",
+            chat_identifier=55555,
+            sender_id=999,
+            sender_username="NFDOJFDSFI",
+            text="да, я тут, ща всё выдам сам",
+            image_url=None,
+        )
+        await runner.on_new_message(SimpleNamespace(message=owner_msg), fake_bot)  # type: ignore[arg-type]
+        assert "55555" not in runner._batches
+        assert get_chat_takeover_remaining(store, "55555") > 0
+
+        # 3. Buyer writes again -> debounces and runs _flush_batch, but AI MUST NOT reply!
+        buyer_msg2 = SimpleNamespace(
+            id=103,
+            chat_id=55555,
+            chat_name="users-999-222",
+            chat_identifier=55555,
+            sender_id=222,
+            sender_username="buyer1",
+            text="хорошо, жду!",
+            image_url=None,
+        )
+        await runner.on_new_message(SimpleNamespace(message=buyer_msg2), fake_bot)  # type: ignore[arg-type]
+        batch = runner._batches.get("55555")
+        if batch and batch.timer_task:
+            await batch.timer_task
+        assert ai.calls == 0
+
+        # 4. Resuming AI or replying via Telegram updates takeover state cleanly
+        bridge.set_chat_takeover("55555", False)
+        assert get_chat_takeover_remaining(store, "55555") == 0.0
+
+        await bridge.send_manual_reply("55555", "отвечаю с тг")
+        assert sent_to_fp[-1] == (55555, "отвечаю с тг")
+        assert get_chat_takeover_remaining(store, "55555") > 0
+
+    try:
+        asyncio.run(_run())
+    finally:
+        store.close()

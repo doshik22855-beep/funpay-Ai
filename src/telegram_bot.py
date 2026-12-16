@@ -1007,6 +1007,32 @@ class TelegramAssistantBot:
                 await callback.answer()
                 return
 
+        if data.startswith("chat_ai_off:") or data.startswith("chat_ai_on:"):
+            if not self.bridge:
+                await callback.answer("FunPay-модуль сейчас не запущен", show_alert=True)
+                return
+            if not self.bridge.is_admin(uid):
+                await callback.answer("Только для владельца (/admin)", show_alert=True)
+                return
+            action_key, chat_id = data.split(":", 1)
+            mute = action_key == "chat_ai_off"
+            self.bridge.set_chat_takeover(chat_id, mute)
+            next_btn = (
+                InlineKeyboardButton(text="🤖 Вернуть ИИ в этот чат", callback_data=f"chat_ai_on:{chat_id}")
+                if mute
+                else InlineKeyboardButton(text="🤫 Перехватить чат (ИИ замолчит)", callback_data=f"chat_ai_off:{chat_id}")
+            )
+            try:
+                await callback.message.edit_reply_markup(
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[next_btn]])
+                )
+            except TelegramBadRequest:
+                pass
+            await callback.answer(
+                "🤫 ИИ молчит в этом чате 20 мин" if mute else "🤖 ИИ снова отвечает в этом чате"
+            )
+            return
+
         await callback.answer()
 
     async def _send_reply(self, bot: Bot, chat_id: int, text: str) -> None:
@@ -1149,7 +1175,20 @@ class TelegramAssistantBot:
         fp_chat_id = match.group(1)
         try:
             sent_text = await self.bridge.send_manual_reply(fp_chat_id, message.text)
-            await message.answer(f"✅ Отправлено в FunPay чат <code>#{html.escape(fp_chat_id)}</code>:\n{html.escape(sent_text)}", parse_mode=ParseMode.HTML)
+            resume_kb = InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="🤖 Вернуть ИИ в этот чат",
+                        callback_data=f"chat_ai_on:{fp_chat_id}",
+                    )
+                ]]
+            )
+            await message.answer(
+                f"✅ Отправлено в FunPay чат <code>#{html.escape(fp_chat_id)}</code> "
+                f"(🤫 ИИ молчит тут 20 мин):\n{html.escape(sent_text)}",
+                reply_markup=resume_kb,
+                parse_mode=ParseMode.HTML,
+            )
         except Exception as exc:
             await message.answer(f"❌ Не удалось отправить в FunPay: {exc}")
         return True

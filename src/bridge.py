@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import html
+import json
 import logging
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from aiogram.enums import ParseMode
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from src.config import Settings
 from src.memory_store import MemoryStore
@@ -30,6 +32,80 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+HUMAN_TAKEOVER_SECONDS = 20 * 60
+_TAKEOVER_SETTING_KEY = "fp_chat_takeovers"
+
+
+def _load_takeovers(store: MemoryStore) -> dict[str, float]:
+    raw = store.get_setting(_TAKEOVER_SETTING_KEY, "")
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return {}
+        now = time.time()
+        return {
+            str(k): float(v)
+            for k, v in data.items()
+            if isinstance(v, (int, float)) and float(v) > now
+        }
+    except Exception:
+        return {}
+
+
+def get_chat_takeover_remaining(
+    store: MemoryStore,
+    chat_id: str,
+    *,
+    now: float | None = None,
+) -> float:
+    """Return remaining mute seconds for `chat_id` while the owner handles it manually."""
+    ts = time.time() if now is None else now
+    raw = store.get_setting(_TAKEOVER_SETTING_KEY, "")
+    if not raw:
+        return 0.0
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return 0.0
+        until = float(data.get(str(chat_id), 0.0) or 0.0)
+        return max(0.0, until - ts)
+    except Exception:
+        return 0.0
+
+
+def set_chat_human_takeover(
+    store: MemoryStore,
+    chat_id: str,
+    *,
+    seconds: float = HUMAN_TAKEOVER_SECONDS,
+    now: float | None = None,
+) -> float:
+    """Silence AI auto-replies in `chat_id` for `seconds` while the owner replies manually."""
+    ts = time.time() if now is None else now
+    takeovers = {
+        k: v
+        for k, v in _load_takeovers(store).items()
+        if v > ts
+    }
+    if seconds > 0:
+        until = ts + seconds
+        takeovers[str(chat_id)] = until
+    else:
+        takeovers.pop(str(chat_id), None)
+        until = 0.0
+    store.set_setting(_TAKEOVER_SETTING_KEY, json.dumps(takeovers, ensure_ascii=False))
+    return until
+
+
+def clear_chat_human_takeover(store: MemoryStore, chat_id: str) -> None:
+    """Resume AI auto-replies in `chat_id` immediately."""
+    takeovers = _load_takeovers(store)
+    if str(chat_id) in takeovers:
+        takeovers.pop(str(chat_id), None)
+        store.set_setting(_TAKEOVER_SETTING_KEY, json.dumps(takeovers, ensure_ascii=False))
+
 
 class FunPayTelegramBridge:
     """Shared coordinator for Telegram notifications, remote replies, and pause state."""
@@ -39,6 +115,24 @@ class FunPayTelegramBridge:
         self.store = store
         self._fp_bot: FpBot | None = None
         self._tg_bot: TgBot | None = None
+        self._cancel_batch_cb: Callable[[str], None] | None = None
+
+    def register_batch_canceller(self, cb: Callable[[str], None]) -> None:
+        self._cancel_batch_cb = cb
+
+    def cancel_pending_reply(self, chat_id: str) -> None:
+        if self._cancel_batch_cb is not None:
+            self._cancel_batch_cb(str(chat_id))
+
+    def set_chat_takeover(self, chat_id: str, active: bool, seconds: float = HUMAN_TAKEOVER_SECONDS) -> float:
+        if active:
+            self.cancel_pending_reply(chat_id)
+            return set_chat_human_takeover(self.store, chat_id, seconds=seconds)
+        clear_chat_human_takeover(self.store, chat_id)
+        return 0.0
+
+    def get_chat_takeover_remaining(self, chat_id: str) -> float:
+        return get_chat_takeover_remaining(self.store, chat_id)
 
     def attach_funpay_bot(self, fp_bot: FpBot) -> None:
         self._fp_bot = fp_bot
@@ -110,6 +204,7 @@ class FunPayTelegramBridge:
         images: list[tuple[bytes, str]] | None = None,
         lot_context: str | None = None,
         needs_human: bool = False,
+        takeover_remaining_sec: float = 0.0,
     ) -> None:
         if not self._tg_bot or not self.admin_id or not self.notify_enabled:
             return
@@ -117,7 +212,10 @@ class FunPayTelegramBridge:
         lines = [
             f"<b>💬 FunPay</b> · <b>{html.escape(buyer_name)}</b> <code>[FP#{html.escape(chat_id)}]</code>",
         ]
-        if needs_human:
+        if takeover_remaining_sec > 0:
+            mins = max(1, int((takeover_remaining_sec + 59) // 60))
+            lines.append(f"🤫 <b>Вы сами ведёте этот диалог</b> (ИИ молчит ещё ~{mins} мин)")
+        elif needs_human:
             lines.append("🚨 <b>НУЖЕН ПРОДАВЕЦ</b> — клиент просит скидку, возврат или админа!")
         if lot_context:
             lines.append(f"📦 <i>{html.escape(lot_context[:400])}</i>")
@@ -125,9 +223,28 @@ class FunPayTelegramBridge:
             lines.append(f"👤: {html.escape(user_text[:1000])}")
         if ai_reply:
             lines.append(f"🤖: {html.escape(ai_reply[:1500])}")
-        elif self.paused:
+        elif takeover_remaining_sec <= 0 and self.paused:
             lines.append("⏸ <i>Автоответ на паузе — сделайте Reply, чтобы ответить вручную.</i>")
-        lines.append("<i>↳ Ответьте (Reply) на это сообщение, чтобы написать покупателю на FunPay.</i>")
+        lines.append("<i>↳ Сделайте Reply, чтобы ответить покупателю (ИИ замолчит на 20 мин).</i>")
+
+        if takeover_remaining_sec > 0:
+            action_kb = InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="🤖 Вернуть ИИ в этот чат",
+                        callback_data=f"chat_ai_on:{chat_id}",
+                    )
+                ]]
+            )
+        else:
+            action_kb = InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="🤫 Перехватить чат (ИИ замолчит)",
+                        callback_data=f"chat_ai_off:{chat_id}",
+                    )
+                ]]
+            )
 
         caption = "\n".join(lines)
         try:
@@ -139,6 +256,7 @@ class FunPayTelegramBridge:
                         chat_id=self.admin_id,
                         photo=photo,
                         caption=caption,
+                        reply_markup=action_kb,
                         parse_mode=ParseMode.HTML,
                     )
                 else:
@@ -146,12 +264,14 @@ class FunPayTelegramBridge:
                     await self._tg_bot.send_message(
                         chat_id=self.admin_id,
                         text=caption[:4000],
+                        reply_markup=action_kb,
                         parse_mode=ParseMode.HTML,
                     )
             else:
                 await self._tg_bot.send_message(
                     chat_id=self.admin_id,
                     text=caption[:4000],
+                    reply_markup=action_kb,
                     parse_mode=ParseMode.HTML,
                 )
         except Exception as exc:
@@ -184,14 +304,28 @@ class FunPayTelegramBridge:
             logger.warning("Failed to send TG sale notification: %s", exc)
 
     async def send_manual_reply(self, chat_id: str, text: str) -> str:
-        """Send a human reply from Telegram directly into the FunPay chat."""
+        """Send a human reply from Telegram directly into the FunPay chat and mute AI there."""
         if self._fp_bot is None:
             raise RuntimeError("FunPay-бот сейчас не подключён.")
         cleaned = sanitize_for_funpay(text)
         if not cleaned:
             raise ValueError("Пустой текст сообщения.")
         target_chat: int | str = int(chat_id) if chat_id.isdigit() else chat_id
-        await self._fp_bot.send_message(chat_id=target_chat, text=cleaned)
+        sent = await self._fp_bot.send_message(chat_id=target_chat, text=cleaned)
+        # Immediately put this chat on human takeover so the AI stays silent while owner talks
+        self.set_chat_takeover(str(chat_id), True)
+        # Persist owner's reply in short-term chat history if buyer is known
+        for b in self.store.list_recent_buyers(50):
+            if b.get("last_chat_id") == str(chat_id):
+                self.store.add_message(
+                    buyer_key=b["buyer_key"],
+                    chat_id=str(chat_id),
+                    role="assistant",
+                    text=cleaned,
+                    sender_name="Продавец",
+                    funpay_msg_id=getattr(sent, "id", None),
+                )
+                break
         return cleaned
 
     async def sync_lots(self) -> tuple[int, list[str]]:

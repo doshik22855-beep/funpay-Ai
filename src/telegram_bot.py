@@ -26,6 +26,7 @@ from aiogram.types import (
 )
 
 from src.assistant import FunPayAIAssistant
+from src.bridge import QUICK_TEMPLATES
 from src.config import Settings
 from src.image_utils import bytes_to_data_url
 
@@ -338,14 +339,50 @@ class TelegramAssistantBot:
                 ],
                 [
                     InlineKeyboardButton(text="📦 Лоты и таймер", callback_data="nav:lots"),
-                    InlineKeyboardButton(text="📜 Правила ИИ", callback_data="nav:rules"),
+                    InlineKeyboardButton(text="⚡ Заказы и отзывы", callback_data="fp:auto_menu"),
                 ],
                 [
+                    InlineKeyboardButton(text="📜 Правила ИИ", callback_data="nav:rules"),
                     InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="nav:report"),
-                    InlineKeyboardButton(text="👥 Клиенты FunPay", callback_data="fp:memories"),
                 ],
-                [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home")],
+                [
+                    InlineKeyboardButton(text="👥 Клиенты FunPay", callback_data="fp:memories"),
+                    InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home"),
+                ],
             ]
+        )
+
+    def _build_auto_features_keyboard(self) -> InlineKeyboardMarkup:
+        assert self.bridge is not None
+        greet_btn = f"🤝 Привет заказчику: {'ВКЛ' if self.bridge.auto_greet_enabled else 'ВЫКЛ'}"
+        thank_btn = f"⭐ Спасибо за закрытие: {'ВКЛ' if self.bridge.auto_thank_enabled else 'ВЫКЛ'}"
+        rev_btn = f"💬 Ответ на отзывы: {'ВКЛ' if self.bridge.auto_review_reply_enabled else 'ВЫКЛ'}"
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=greet_btn, callback_data="fp:toggle_greet")],
+                [InlineKeyboardButton(text=thank_btn, callback_data="fp:toggle_thank")],
+                [InlineKeyboardButton(text=rev_btn, callback_data="fp:toggle_review_reply")],
+                [
+                    InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
+                    InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
+                ],
+            ]
+        )
+
+    def _format_auto_features_text(self) -> str:
+        assert self.bridge is not None
+        g = "✅ ВКЛ" if self.bridge.auto_greet_enabled else "⏹ ВЫКЛ"
+        t = "✅ ВКЛ" if self.bridge.auto_thank_enabled else "⏹ ВЫКЛ"
+        r = "✅ ВКЛ" if self.bridge.auto_review_reply_enabled else "⏹ ВЫКЛ"
+        return (
+            "⚡ <b>Авто-фичи по заказам и отзывам</b>\n\n"
+            "<blockquote>"
+            f"🤝 <b>Приветствие после оплаты:</b> {g}\n"
+            f"⭐ <b>Благодарность после подтверждения:</b> {t}\n"
+            f"💬 <b>Авто-ответ на отзывы 4–5★:</b> {r}\n"
+            "🛑 <b>Перехват диалога:</b> если вы пишете сами — ИИ сразу замолкает в этом чате"
+            "</blockquote>\n\n"
+            "<i>Нажмите на нужный пункт ниже, чтобы включить или выключить:</i>"
         )
 
     def _build_lots_keyboard(self) -> InlineKeyboardMarkup:
@@ -369,6 +406,7 @@ class TelegramAssistantBot:
                     InlineKeyboardButton(text=raise_btn, callback_data="fp:toggle_raise"),
                     InlineKeyboardButton(text=watch_btn, callback_data="fp:toggle_watch"),
                 ],
+                [InlineKeyboardButton(text="💡 Готовые микро-лоты (под автовыдачу)", callback_data="fp:micro_lots")],
                 [
                     InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
                     InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
@@ -937,6 +975,41 @@ class TelegramAssistantBot:
                 await self._safe_edit(callback, self.bridge.format_learned_lots(), self._build_lots_keyboard())
                 await callback.answer("Слежка ВКЛ" if self.bridge.lots_watch_enabled else "Слежка ВЫКЛ")
                 return
+            if action == "auto_menu":
+                await self._safe_edit(callback, self._format_auto_features_text(), self._build_auto_features_keyboard())
+                await callback.answer()
+                return
+            if action == "toggle_greet":
+                self.bridge.set_auto_greet_enabled(not self.bridge.auto_greet_enabled)
+                await self._safe_edit(callback, self._format_auto_features_text(), self._build_auto_features_keyboard())
+                await callback.answer("Авто-привет обновлен")
+                return
+            if action == "toggle_thank":
+                self.bridge.set_auto_thank_enabled(not self.bridge.auto_thank_enabled)
+                await self._safe_edit(callback, self._format_auto_features_text(), self._build_auto_features_keyboard())
+                await callback.answer("Благодарность обновлена")
+                return
+            if action == "toggle_review_reply":
+                self.bridge.set_auto_review_reply_enabled(not self.bridge.auto_review_reply_enabled)
+                await self._safe_edit(callback, self._format_auto_features_text(), self._build_auto_features_keyboard())
+                await callback.answer("Авто-ответ на отзывы обновлен")
+                return
+            if action == "micro_lots":
+                pack_path = self.settings.shop_knowledge_path.parent / "micro_lots_pack.md"
+                raw = pack_path.read_text(encoding="utf-8") if pack_path.exists() else "Шаблоны пока не найдены."
+                back_kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[
+                        InlineKeyboardButton(text="⬅️ К лотам", callback_data="nav:lots"),
+                        InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
+                    ]]
+                )
+                await self._safe_edit(
+                    callback,
+                    f"💡 <b>Готовые микро-лоты с автовыдачей</b>\n\n<blockquote>{html.escape(raw[:3400])}</blockquote>",
+                    back_kb,
+                )
+                await callback.answer()
+                return
             if action == "lots":
                 await self._safe_edit(callback, self.bridge.format_learned_lots(), self._build_lots_keyboard())
                 await callback.answer()
@@ -1017,21 +1090,93 @@ class TelegramAssistantBot:
             action_key, chat_id = data.split(":", 1)
             mute = action_key == "chat_ai_off"
             self.bridge.set_chat_takeover(chat_id, mute)
-            next_btn = (
-                InlineKeyboardButton(text="🤖 Вернуть ИИ в этот чат", callback_data=f"chat_ai_on:{chat_id}")
+            next_rows = (
+                [
+                    [InlineKeyboardButton(text="🤖 Вернуть ИИ в этот чат", callback_data=f"chat_ai_on:{chat_id}")],
+                    [InlineKeyboardButton(text="⚡ Быстрые шаблоны", callback_data=f"tpl_menu:{chat_id}")],
+                ]
                 if mute
-                else InlineKeyboardButton(text="🤫 Перехватить чат (ИИ замолчит)", callback_data=f"chat_ai_off:{chat_id}")
+                else [[
+                    InlineKeyboardButton(text="🤫 Остановить ИИ тут", callback_data=f"chat_ai_off:{chat_id}"),
+                    InlineKeyboardButton(text="⚡ Шаблоны", callback_data=f"tpl_menu:{chat_id}"),
+                ]]
             )
             try:
                 await callback.message.edit_reply_markup(
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[next_btn]])
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=next_rows)
                 )
             except TelegramBadRequest:
                 pass
             await callback.answer(
-                "🤫 ИИ молчит в этом чате 20 мин" if mute else "🤖 ИИ снова отвечает в этом чате"
+                "🛑 ИИ остановлен в этом чате" if mute else "🤖 ИИ снова отвечает в этом чате"
             )
             return
+
+        if data.startswith("tpl_menu:") or data.startswith("tpl_back:") or data.startswith("tpl_send:"):
+            if not self.bridge:
+                await callback.answer("FunPay-модуль сейчас не запущен", show_alert=True)
+                return
+            if not self.bridge.is_admin(uid):
+                await callback.answer("Только для владельца (/admin)", show_alert=True)
+                return
+            parts = data.split(":")
+            if parts[0] == "tpl_menu":
+                chat_id = parts[1]
+                tpl_rows = [
+                    [InlineKeyboardButton(text=title, callback_data=f"tpl_send:{key}:{chat_id}")]
+                    for key, (title, _) in QUICK_TEMPLATES.items()
+                ]
+                tpl_rows.append([InlineKeyboardButton(text="⬅️ Свернуть шаблоны", callback_data=f"tpl_back:{chat_id}")])
+                try:
+                    await callback.message.edit_reply_markup(
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=tpl_rows)
+                    )
+                except TelegramBadRequest:
+                    pass
+                await callback.answer()
+                return
+            if parts[0] == "tpl_back":
+                chat_id = parts[1]
+                muted = self.bridge.get_chat_takeover_remaining(chat_id) > 0
+                rows = (
+                    [
+                        [InlineKeyboardButton(text="🤖 Вернуть ИИ в этот чат", callback_data=f"chat_ai_on:{chat_id}")],
+                        [InlineKeyboardButton(text="⚡ Быстрые шаблоны", callback_data=f"tpl_menu:{chat_id}")],
+                    ]
+                    if muted
+                    else [[
+                        InlineKeyboardButton(text="🤫 Остановить ИИ тут", callback_data=f"chat_ai_off:{chat_id}"),
+                        InlineKeyboardButton(text="⚡ Шаблоны", callback_data=f"tpl_menu:{chat_id}"),
+                    ]]
+                )
+                try:
+                    await callback.message.edit_reply_markup(
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
+                    )
+                except TelegramBadRequest:
+                    pass
+                await callback.answer()
+                return
+            if parts[0] == "tpl_send" and len(parts) >= 3:
+                tpl_key, chat_id = parts[1], parts[2]
+                tpl = QUICK_TEMPLATES.get(tpl_key)
+                if not tpl:
+                    await callback.answer("Шаблон не найден")
+                    return
+                sent_text = await self.bridge.send_manual_reply(chat_id, tpl[1])
+                await callback.answer("✅ Отправлено в FunPay (ИИ остановлен в этом чате)", show_alert=True)
+                resume_rows = [
+                    [InlineKeyboardButton(text="🤖 Вернуть ИИ в этот чат", callback_data=f"chat_ai_on:{chat_id}")],
+                    [InlineKeyboardButton(text="⚡ Быстрые шаблоны", callback_data=f"tpl_menu:{chat_id}")],
+                ]
+                try:
+                    await callback.message.edit_reply_markup(
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=resume_rows)
+                    )
+                except TelegramBadRequest:
+                    pass
+                logger.info("Sent quick template '%s' to FunPay chat %s: %s", tpl_key, chat_id, sent_text)
+                return
 
         await callback.answer()
 
@@ -1185,7 +1330,7 @@ class TelegramAssistantBot:
             )
             await message.answer(
                 f"✅ Отправлено в FunPay чат <code>#{html.escape(fp_chat_id)}</code> "
-                f"(🤫 ИИ молчит тут 20 мин):\n{html.escape(sent_text)}",
+                f"(🛑 ИИ остановлен в этом чате):\n{html.escape(sent_text)}",
                 reply_markup=resume_kb,
                 parse_mode=ParseMode.HTML,
             )

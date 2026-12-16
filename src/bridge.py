@@ -32,8 +32,24 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-HUMAN_TAKEOVER_SECONDS = 20 * 60
+# Freeze AI indefinitely (30 days) once owner intervenes in a chat, until resumed via button
+HUMAN_TAKEOVER_SECONDS = 30 * 24 * 3600
 _TAKEOVER_SETTING_KEY = "fp_chat_takeovers"
+
+QUICK_TEMPLATES: dict[str, tuple[str, str]] = {
+    "issued": (
+        "✅ Товар выдан",
+        "Здравствуйте! Товар/услуга по вашему заказу готовы и выданы. Проверьте, пожалуйста — если всё отлично, подтвердите заказ на FunPay!",
+    ),
+    "working": (
+        "👋 Скоро сделаю",
+        "Привет! Заказ/сообщение вижу, уже в процессе — скоро всё отправлю, спасибо за ожидание!",
+    ),
+    "guide": (
+        "🔧 Как запустить",
+        "Подсказка по запуску: распакуйте файлы, прочитайте инструкцию в комплекте и напишите сюда, если возникнет ошибка или понадобится помощь!",
+    ),
+}
 
 
 def _load_takeovers(store: MemoryStore) -> dict[str, float]:
@@ -194,6 +210,27 @@ class FunPayTelegramBridge:
     def set_lots_watch_enabled(self, enabled: bool) -> None:
         self.store.set_setting("fp_lots_watch", "1" if enabled else "0")
 
+    @property
+    def auto_greet_enabled(self) -> bool:
+        return self.store.get_setting("fp_auto_greet", "1") == "1"
+
+    def set_auto_greet_enabled(self, enabled: bool) -> None:
+        self.store.set_setting("fp_auto_greet", "1" if enabled else "0")
+
+    @property
+    def auto_thank_enabled(self) -> bool:
+        return self.store.get_setting("fp_auto_thank", "1") == "1"
+
+    def set_auto_thank_enabled(self, enabled: bool) -> None:
+        self.store.set_setting("fp_auto_thank", "1" if enabled else "0")
+
+    @property
+    def auto_review_reply_enabled(self) -> bool:
+        return self.store.get_setting("fp_auto_review_reply", "1") == "1"
+
+    def set_auto_review_reply_enabled(self, enabled: bool) -> None:
+        self.store.set_setting("fp_auto_review_reply", "1" if enabled else "0")
+
     async def notify_buyer_message(
         self,
         *,
@@ -213,8 +250,7 @@ class FunPayTelegramBridge:
             f"<b>💬 FunPay</b> · <b>{html.escape(buyer_name)}</b> <code>[FP#{html.escape(chat_id)}]</code>",
         ]
         if takeover_remaining_sec > 0:
-            mins = max(1, int((takeover_remaining_sec + 59) // 60))
-            lines.append(f"🤫 <b>Вы сами ведёте этот диалог</b> (ИИ молчит ещё ~{mins} мин)")
+            lines.append("🤫 <b>ИИ остановлен в этом чате</b> (вы перехватили диалог)")
         elif needs_human:
             lines.append("🚨 <b>НУЖЕН ПРОДАВЕЦ</b> — клиент просит скидку, возврат или админа!")
         if lot_context:
@@ -225,25 +261,23 @@ class FunPayTelegramBridge:
             lines.append(f"🤖: {html.escape(ai_reply[:1500])}")
         elif takeover_remaining_sec <= 0 and self.paused:
             lines.append("⏸ <i>Автоответ на паузе — сделайте Reply, чтобы ответить вручную.</i>")
-        lines.append("<i>↳ Сделайте Reply, чтобы ответить покупателю (ИИ замолчит на 20 мин).</i>")
+        lines.append("<i>↳ Сделайте Reply, чтобы написать клиенту (ИИ сразу замолчит в этом чате).</i>")
 
         if takeover_remaining_sec > 0:
             action_kb = InlineKeyboardMarkup(
-                inline_keyboard=[[
-                    InlineKeyboardButton(
-                        text="🤖 Вернуть ИИ в этот чат",
-                        callback_data=f"chat_ai_on:{chat_id}",
-                    )
-                ]]
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🤖 Вернуть ИИ в этот чат", callback_data=f"chat_ai_on:{chat_id}")],
+                    [InlineKeyboardButton(text="⚡ Быстрые шаблоны", callback_data=f"tpl_menu:{chat_id}")],
+                ]
             )
         else:
             action_kb = InlineKeyboardMarkup(
-                inline_keyboard=[[
-                    InlineKeyboardButton(
-                        text="🤫 Перехватить чат (ИИ замолчит)",
-                        callback_data=f"chat_ai_off:{chat_id}",
-                    )
-                ]]
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="🤫 Остановить ИИ тут", callback_data=f"chat_ai_off:{chat_id}"),
+                        InlineKeyboardButton(text="⚡ Шаблоны", callback_data=f"tpl_menu:{chat_id}"),
+                    ]
+                ]
             )
 
         caption = "\n".join(lines)
@@ -284,24 +318,64 @@ class FunPayTelegramBridge:
         buyer_name: str,
         title: str,
         total_text: str,
+        chat_id: str | None = None,
     ) -> None:
         if not self._tg_bot or not self.admin_id or not self.notify_enabled:
             return
+        tag = f" <code>[FP#{html.escape(chat_id)}]</code>" if chat_id else ""
         text = (
-            f"💰 <b>Новый заказ на FunPay!</b>\n"
+            f"💰 <b>Новый заказ на FunPay!</b>{tag}\n"
             f"Заказ: <code>#{html.escape(order_id)}</code>\n"
             f"Покупатель: <b>{html.escape(buyer_name)}</b>\n"
             f"Лот: {html.escape(title)}\n"
             f"Сумма: <b>{html.escape(total_text)}</b>"
         )
+        kb = None
+        if chat_id:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(text="⚡ Выдать по шаблону", callback_data=f"tpl_menu:{chat_id}"),
+                    InlineKeyboardButton(text="🤫 Стоп ИИ тут", callback_data=f"chat_ai_off:{chat_id}"),
+                ]]
+            )
         try:
             await self._tg_bot.send_message(
                 chat_id=self.admin_id,
                 text=text,
+                reply_markup=kb,
                 parse_mode=ParseMode.HTML,
             )
         except Exception as exc:
             logger.warning("Failed to send TG sale notification: %s", exc)
+
+    async def notify_new_review(
+        self,
+        *,
+        order_id: str,
+        buyer_name: str,
+        rating: int | None,
+        review_text: str,
+        ai_reply: str | None = None,
+    ) -> None:
+        if not self._tg_bot or not self.admin_id or not self.notify_enabled:
+            return
+        stars = f"{'⭐' * max(1, min(5, rating))} ({rating}/5)" if rating else "без оценки"
+        warn = "🚨 <b>Низкая оценка — проверьте заказ вручную!</b>\n" if (rating is not None and rating <= 3) else ""
+        lines = [
+            f"🌟 <b>Новый отзыв на FunPay!</b> {stars}",
+            f"{warn}Заказ: <code>#{html.escape(order_id)}</code> · От: <b>{html.escape(buyer_name)}</b>",
+            f"<blockquote>{html.escape(review_text or '(пустой отзыв)')}</blockquote>",
+        ]
+        if ai_reply:
+            lines.append(f"🤖 <b>Ответ под отзывом:</b> {html.escape(ai_reply)}")
+        try:
+            await self._tg_bot.send_message(
+                chat_id=self.admin_id,
+                text="\n".join(lines)[:4000],
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as exc:
+            logger.warning("Failed to send TG review notification: %s", exc)
 
     async def send_manual_reply(self, chat_id: str, text: str) -> str:
         """Send a human reply from Telegram directly into the FunPay chat and mute AI there."""

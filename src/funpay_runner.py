@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -13,11 +14,14 @@ from funpaybotengine import Bot, Dispatcher, Router
 from funpaybotengine.dispatching.events.builtin_events import (
     NewMessageEvent,
     NewPurchaseEvent,
+    NewReviewEvent,
     NewSaleEvent,
+    SaleClosedEvent,
 )
 from funpaybotengine.dispatching.filters.message_filters import MessageTypeFilter
 from funpaybotengine.runner.config import RunnerConfig
 from funpaybotengine.types import CurrentlyViewingOfferInfo, Message
+from funpaybotengine.types.enums import MessageType
 
 from src.assistant import FunPayAIAssistant
 from src.bridge import (
@@ -51,6 +55,49 @@ class _PendingBatch:
     messages: list[tuple[int, str]] = field(default_factory=list)
     image_urls: list[str] = field(default_factory=list)
     timer_task: asyncio.Task[None] | None = None
+
+
+_SYSTEM_NOTIFICATION_PATTERNS = (
+    re.compile(r"подтвердил\w*\s+успешное\s+выполнение\s+заказа", re.IGNORECASE),
+    re.compile(r"отправил\w*\s+деньги\s+продавц", re.IGNORECASE),
+    re.compile(r"написал\w*\s+отзыв\s+к\s+заказу", re.IGNORECASE),
+    re.compile(r"ответил\w*\s+на\s+отзыв\s+к\s+заказу", re.IGNORECASE),
+    re.compile(r"(изменил|удалил)\w*\s+отзыв\s+к\s+заказу", re.IGNORECASE),
+    re.compile(r"(покупатель|buyer)\s+.+\s+(оплатил|paid\s+for)\s+заказ", re.IGNORECASE),
+    re.compile(r"(вернул\w*\s+деньги|оформил\w*\s+возврат|открыт\s+спор|переоткрыл\w*\s+заказ)", re.IGNORECASE),
+    re.compile(r"confirmed\s+the\s+order|left\s+a\s+review|replied\s+to\s+the\s+review", re.IGNORECASE),
+)
+
+
+def _is_system_funpay_notification(
+    message: Message,
+    sender_id: int | None = None,
+    sender_username: str = "",
+    msg_text: str = "",
+) -> bool:
+    """Strictly block FunPay system/order/review alerts from reaching the AI."""
+    meta = getattr(message, "meta", None)
+    if meta is not None:
+        mtype = getattr(meta, "type", MessageType.NON_SYSTEM)
+        if mtype != MessageType.NON_SYSTEM:
+            return True
+
+    sid = message.sender_id if sender_id is None else sender_id
+    uname = (sender_username or getattr(message, "sender_username", "") or "").strip().lower()
+    if sid == 0 or uname == "funpay":
+        return True
+
+    badge = getattr(message, "badge", None)
+    badge_text = str(getattr(badge, "text", badge) or "").strip().lower()
+    if any(tag in badge_text for tag in ("оповещ", "system", "notif")):
+        return True
+
+    clean_text = " ".join((msg_text or getattr(message, "text", "") or "").split())
+    if clean_text:
+        for pat in _SYSTEM_NOTIFICATION_PATTERNS:
+            if pat.search(clean_text):
+                return True
+    return False
 
 
 def _is_private_chat(message: Message) -> bool:
@@ -102,19 +149,22 @@ class FunPayBotRunner:
         chat_key = str(message.chat_identifier or "")
         if message.sender_id is not None or message.sender_username:
             sender = (message.sender_id, message.sender_username or "")
-            self._last_sender_by_chat[chat_key] = sender
+            if not _is_system_funpay_notification(message, sender[0], sender[1], ""):
+                self._last_sender_by_chat[chat_key] = sender
             return sender
 
         cached = self._last_sender_by_chat.get(chat_key)
         if cached is not None:
             return cached
 
-        # Fallback: fetch recent chat history backwards to identify the heading sender
+        # Fallback: inspect chat history backwards (newest -> oldest) skipping FunPay alerts
         if message.chat_id is not None:
             try:
                 history = await bot.get_chat_history(chat_id=message.chat_id)
-                for msg in history:
+                for msg in reversed(history):
                     if msg.id <= message.id and (msg.sender_id is not None or msg.sender_username):
+                        if _is_system_funpay_notification(msg, msg.sender_id, msg.sender_username or "", msg.text or ""):
+                            continue
                         sender = (msg.sender_id, msg.sender_username or "")
                         self._last_sender_by_chat[chat_key] = sender
                         return sender
@@ -280,8 +330,65 @@ class FunPayBotRunner:
             logger.warning("Error downloading image %s: %s", url, exc)
             return None
 
+    async def _send_delayed_order_greeting(
+        self,
+        bot: Bot,
+        chat_id: int | str,
+        order_id: str,
+        auto_delivered: bool,
+    ) -> None:
+        await asyncio.sleep(4.0)
+        chat_key = str(chat_id)
+        if self.settings.dry_run:
+            return
+        if self.bridge and (self.bridge.paused or not self.bridge.auto_greet_enabled):
+            return
+        if get_chat_takeover_remaining(self.assistant.store, chat_key) > 0:
+            return
+        body = (
+            f"Спасибо за заказ #{order_id}! Товар с автовыдачей уже отправлен — "
+            "если будут вопросы по запуску или настройке, напишите сюда, помогу!"
+            if auto_delivered
+            else f"Спасибо за заказ #{order_id}! Напишите, пожалуйста, нужные детали в этот чат — скоро всё оформим!"
+        )
+        prefix = self.settings.funpay_reply_prefix
+        text = sanitize_for_funpay(f"{prefix}\n{body}" if prefix else body)
+        try:
+            await bot.send_message(chat_id=chat_id, text=text)
+            self.assistant.store.set_setting(f"greeted_order_{order_id}", "1")
+        except Exception as exc:
+            logger.debug("Failed to send greeting for order %s: %s", order_id, exc)
+
+    async def _send_delayed_order_thanks(
+        self,
+        bot: Bot,
+        chat_id: int | str,
+        order_id: str,
+    ) -> None:
+        await asyncio.sleep(5.0)
+        chat_key = str(chat_id)
+        if self.settings.dry_run:
+            return
+        if self.assistant.store.get_setting(f"thanked_order_{order_id}", "") == "1":
+            return
+        if self.bridge and (self.bridge.paused or not self.bridge.auto_thank_enabled):
+            return
+        if get_chat_takeover_remaining(self.assistant.store, chat_key) > 0:
+            return
+        body = (
+            f"Спасибо за подтверждение заказа #{order_id}! "
+            "Если всё прошло отлично и есть минутка — буду очень рад вашему отзыву!"
+        )
+        prefix = self.settings.funpay_reply_prefix
+        text = sanitize_for_funpay(f"{prefix}\n{body}" if prefix else body)
+        try:
+            await bot.send_message(chat_id=chat_id, text=text)
+            self.assistant.store.set_setting(f"thanked_order_{order_id}", "1")
+        except Exception as exc:
+            logger.debug("Failed to send thank-you for order %s: %s", order_id, exc)
+
     async def on_new_sale(self, event: NewSaleEvent, bot: Bot) -> None:
-        """Record new sale for daily stats and forward notification to Telegram admin."""
+        """Record new sale, notify Telegram, and optionally greet buyer in order chat."""
         try:
             preview = await event.get_order_preview()
             order_id = str(getattr(preview, "id", ""))
@@ -295,6 +402,15 @@ class FunPayBotRunner:
             total_float = float(total_val) if isinstance(total_val, (int, float)) else None
             total_text = f"{total_val} {total_char}" if total_val is not None else "—"
 
+            order_chat_id: int | str | None = None
+            auto_delivered = False
+            try:
+                order_page = await event.get_order_page()
+                order_chat_id = getattr(getattr(order_page, "chat", None), "id", None)
+                auto_delivered = bool(getattr(order_page, "delivered_goods", None))
+            except Exception:
+                order_chat_id = None
+
             if order_id:
                 self.assistant.store.record_sale(
                     order_id=order_id,
@@ -305,7 +421,12 @@ class FunPayBotRunner:
                 )
                 if buyer_id is not None:
                     bkey = f"fp_user:{int(buyer_id)}"
-                    self.assistant.store.upsert_buyer(bkey, username=buyer_name, user_id=int(buyer_id))
+                    self.assistant.store.upsert_buyer(
+                        bkey,
+                        username=buyer_name,
+                        user_id=int(buyer_id),
+                        chat_id=str(order_chat_id) if order_chat_id is not None else None,
+                    )
                     self.assistant.store.add_memory(
                         scope="buyer",
                         buyer_key=bkey,
@@ -321,9 +442,92 @@ class FunPayBotRunner:
                     buyer_name=buyer_name,
                     title=title,
                     total_text=total_text,
+                    chat_id=str(order_chat_id) if order_chat_id is not None else None,
+                )
+
+            if (
+                order_id
+                and order_chat_id is not None
+                and (not self.bridge or self.bridge.auto_greet_enabled)
+                and self.assistant.store.get_setting(f"greeted_order_{order_id}", "") != "1"
+            ):
+                asyncio.create_task(
+                    self._send_delayed_order_greeting(bot, order_chat_id, order_id, auto_delivered)
                 )
         except Exception as exc:
             logger.debug("Could not process NewSaleEvent: %s", exc)
+
+    async def on_sale_closed(self, event: SaleClosedEvent, bot: Bot) -> None:
+        """Send a polite thank-you note after order confirmation if the owner isn't handling the chat."""
+        try:
+            order_page = await event.get_order_page()
+            order_id = str(getattr(order_page, "order_id", "") or "")
+            chat_id = getattr(getattr(order_page, "chat", None), "id", None)
+            if not order_id or chat_id is None:
+                return
+            if self.bridge and not self.bridge.auto_thank_enabled:
+                return
+            if self.assistant.store.get_setting(f"thanked_order_{order_id}", "") == "1":
+                return
+            asyncio.create_task(self._send_delayed_order_thanks(bot, chat_id, order_id))
+        except Exception as exc:
+            logger.debug("Could not process SaleClosedEvent: %s", exc)
+
+    async def on_new_review(self, event: NewReviewEvent, bot: Bot) -> None:
+        """Forward new reviews to Telegram and optionally post an AI reply to 4-5 star reviews."""
+        try:
+            order_page = await event.get_order_page()
+            order_id = str(getattr(order_page, "order_id", "") or "")
+            review = getattr(order_page, "review", None)
+            if not order_id or review is None:
+                return
+            if getattr(review, "reply", None):
+                return
+
+            rating = getattr(review, "rating", None)
+            review_text = str(getattr(review, "text", "") or "").strip()
+            buyer_name = str(getattr(review, "sender_username", "") or "Покупатель")
+            title = str(getattr(order_page, "short_description", "") or "")
+
+            ai_reply_sent: str | None = None
+            auto_on = not self.bridge or self.bridge.auto_review_reply_enabled
+            if auto_on and not self.settings.dry_run and (rating is None or rating >= 4):
+                reply_text = ""
+                try:
+                    resp = await self.assistant.ai.complete([
+                        {
+                            "role": "system",
+                            "content": (
+                                "Напиши короткий, дружелюбный и живой ответ продавца на отзыв покупателя на FunPay "
+                                "(1-2 предложения, без Markdown и без воды)."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": f"Товар: {title or 'заказ'}\nОценка: {rating or 5}/5\nОтзыв от {buyer_name}: {review_text or '(без текста)'}",
+                        },
+                    ])
+                    reply_text = sanitize_for_funpay(resp.text)[:450]
+                except Exception:
+                    reply_text = ""
+                if not reply_text:
+                    reply_text = f"Спасибо большое за отзыв и заказ #{order_id}! Будем рады видеть вас снова!"
+                try:
+                    await bot.review(order_id=order_id, text=reply_text, rating=0)
+                    ai_reply_sent = reply_text
+                except Exception as exc:
+                    logger.warning("Failed to reply to review for order %s: %s", order_id, exc)
+
+            if self.bridge:
+                await self.bridge.notify_new_review(
+                    order_id=order_id,
+                    buyer_name=buyer_name,
+                    rating=rating,
+                    review_text=review_text,
+                    ai_reply=ai_reply_sent,
+                )
+        except Exception as exc:
+            logger.debug("Could not process NewReviewEvent: %s", exc)
 
     async def _flush_batch(self, bot: Bot, chat_key: str) -> None:
         await asyncio.sleep(self.settings.debounce_seconds)
@@ -446,6 +650,11 @@ class FunPayBotRunner:
                 return
 
             try:
+                if get_chat_takeover_remaining(self.assistant.store, chat_key) > 0:
+                    logger.info("Owner intervened during AI generation for chat %s — dropping AI reply", chat_key)
+                    return
+                if self.bridge and self.bridge.paused:
+                    return
                 sent = await bot.send_message(chat_id=batch.chat_id, text=final_text)
                 if sent is not None:
                     self._last_sender_by_chat[chat_key] = (bot.userid, bot.username or "")
@@ -481,6 +690,10 @@ class FunPayBotRunner:
             logger.debug("Skipping empty message %s in chat %s", message.id, message.chat_identifier)
             return
 
+        if _is_system_funpay_notification(message, msg_text=msg_text):
+            logger.debug("Skipping FunPay system notification in chat %s: %s", message.chat_identifier, msg_text[:80])
+            return
+
         # Ignore auto-replies from another AI bot to prevent infinite bot-to-bot loops
         clean_head = msg_text.lstrip("\u2061\u200b\u200c\u200d🤖 ")
         if clean_head.startswith("[AI-ассистент]"):
@@ -491,6 +704,9 @@ class FunPayBotRunner:
             return
 
         sender_id, sender_username = await self._resolve_sender(bot, message)
+        if _is_system_funpay_notification(message, sender_id, sender_username, msg_text):
+            logger.debug("Skipping FunPay notification after sender resolution in chat %s", message.chat_identifier)
+            return
         if await bot.storage.is_message_sent_by_bot(message.id):
             return
         if sender_id is not None and bot.initialized and sender_id == bot.userid:
@@ -597,6 +813,8 @@ class FunPayBotRunner:
         )(self.on_new_message)
         router.on_new_purchase(handler_id="ai_on_new_purchase")(self.on_new_purchase)
         router.on_new_sale(handler_id="ai_on_new_sale")(self.on_new_sale)
+        router.on_sale_closed(handler_id="ai_on_sale_closed")(self.on_sale_closed)
+        router.on_new_review(handler_id="ai_on_new_review")(self.on_new_review)
 
         dp = Dispatcher()
         dp.connect_router(router)

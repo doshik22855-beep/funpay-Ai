@@ -603,6 +603,9 @@ class TelegramAssistantBot:
                     InlineKeyboardButton(text="🔍 Импорт серверов", callback_data="vip:discover"),
                 ],
                 [
+                    InlineKeyboardButton(text="👥 Вкл. Friends Allowed везде", callback_data="vip:enable_friends_all"),
+                ],
+                [
                     InlineKeyboardButton(text="🧪 Тест выдачи (по нику)", callback_data="vip:test_prompt"),
                     InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
                 ],
@@ -635,6 +638,7 @@ class TelegramAssistantBot:
         ])
         rows.append([
             InlineKeyboardButton(text="⚡ Создать из VIP-лотов FunPay", callback_data="vip:sync_from_lots"),
+            InlineKeyboardButton(text="👥 Вкл. Friends Allowed везде", callback_data="vip:enable_friends_all"),
         ])
         rows.append([
             InlineKeyboardButton(text="⬅️ К VIP-панели", callback_data="vip:home"),
@@ -1829,6 +1833,43 @@ class TelegramAssistantBot:
                 )
                 await callback.answer()
                 return
+            if data == "vip:enable_friends_all":
+                if not vip.get_cookie():
+                    await callback.answer("Сначала подключите .ROBLOSECURITY cookie!", show_alert=True)
+                    return
+                await callback.answer("⏳ Включаю Friends Allowed на всех серверах...")
+                stats = await vip.enable_friends_allowed_everywhere()
+                if stats["total"] == 0:
+                    msg_err = (
+                        f"❌ Не нашёл активных VIP-серверов через API ({stats.get('diag') or 'пусто'}).\n\n"
+                        "Если Roblox скрывает список с сервера в Германии — используй браузерный скрипт, который я дал в чате!"
+                    )
+                    await self._safe_edit(
+                        callback,
+                        msg_err,
+                        InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="vip:home")]]),
+                    )
+                    return
+                err_txt = ("\n\n⚠️ Ошибки:\n• " + "\n• ".join(html.escape(e) for e in stats["errors"])) if stats["errors"] else ""
+                cap_hint = (
+                    "\n\n🛡 <i>Roblox попросил капчу на части запросов с IP сервера — добей остаток через браузерную консоль!</i>"
+                    if stats["captcha"]
+                    else ""
+                )
+                report = (
+                    "👥 <b>Массовое включение Friends Allowed</b>\n\n"
+                    f"🔎 Найдено серверов: <b>{stats['total']}</b>\n"
+                    f"✅ Включено сейчас: <b>{stats['enabled']}</b>\n"
+                    f"🟢 Уже было ВКЛ: <b>{stats['already']}</b>\n"
+                    f"⚠️ Ошибок / капча: <b>{stats['failed']}</b>"
+                    f"{err_txt}{cap_hint}"
+                )
+                await self._safe_edit(
+                    callback,
+                    report,
+                    InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К VIP-панели", callback_data="vip:home")]]),
+                )
+                return
             if data == "vip:discover":
                 cookie = vip.get_cookie()
                 if not cookie:
@@ -1842,8 +1883,12 @@ class TelegramAssistantBot:
                     )
                     return
                 imported = 0
+                existing_by_name = {s.name.strip().lower(): s for s in self.assistant.store.list_vip_servers()}
                 for item in found:
-                    existing = self.assistant.store.get_vip_server_by_roblox_id(item.vip_server_id)
+                    existing = (
+                        self.assistant.store.get_vip_server_by_roblox_id(item.vip_server_id)
+                        or existing_by_name.get(item.name.strip().lower())
+                    )
                     if existing is None:
                         self.assistant.store.create_or_update_vip_server(
                             name=item.name,
@@ -1860,7 +1905,7 @@ class TelegramAssistantBot:
                             server_id=existing.id,
                             name=new_name,
                             invite_link=item.invite_link or existing.invite_link,
-                            vip_server_id=existing.vip_server_id,
+                            vip_server_id=item.vip_server_id,
                             universe_id=item.universe_id or existing.universe_id,
                             access_mode="friend" if existing.access_mode == "whitelist" else existing.access_mode,
                             notes=item.game_name or existing.notes,

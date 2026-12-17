@@ -20,6 +20,35 @@ logger = logging.getLogger(__name__)
 _MSK = dt.timezone(dt.timedelta(hours=3))
 MAX_PLAYERS_PER_RENTAL = 4  # Renter + up to 3 friends
 
+# Verified rootPlaceIds for all 25 VIP catalog games (used when my-private-servers API returns empty)
+KNOWN_VIP_PLACE_IDS: dict[str, int] = {
+    "Fisch": 16732694052,
+    "King Legacy": 4520749081,
+    "Bee Swarm Simulator": 1537690962,
+    "Pet Simulator 99": 8737899170,
+    "Blox Fruits": 2753915549,
+    "YBA": 2809202155,
+    "War Tycoon": 4639625707,
+    "The Forge": 76558904092080,
+    "Jailbreak": 606849621,
+    "Steal a Brainrot": 109983668079237,
+    "Escape Tsunami for Brainrots": 131623223084840,
+    "Creatures of Sonaria": 5233782396,
+    "Garden Tower Defense": 108533757090220,
+    "Da Hood": 2788229376,
+    "Blue Lock Rivals": 18668065416,
+    "Untitled Boxing Game": 13621938427,
+    "Tower Defense Simulator": 3260590327,
+    "Evade": 9872472334,
+    "Murder Mystery 2": 142823291,
+    "Brookhaven": 4924922222,
+    "Dress to Impress": 15101393044,
+    "Arsenal": 286090429,
+    "BedWars": 6872265039,
+    "Build a Boat for Treasure": 537413528,
+    "Driving Empire": 3351674303,
+}
+
 _FRIEND_ADD_RE = re.compile(
     r"(?:@|\b(?:друг\w*|кент\w*|брат\w*|добав\w*|закин\w*|ник\w*|пригл\w*|тимейт\w*|сквад\w*|username|nick)\b)",
     re.IGNORECASE,
@@ -455,13 +484,13 @@ class RobloxClient:
         )
 
     async def list_my_private_servers(self, cookie: str) -> tuple[list[RobloxServerInfo], str]:
-        """List private servers owned by the authenticated Roblox account across API variants."""
+        """List private servers owned by the authenticated account (my-private-servers + placeId fallback)."""
         servers: list[RobloxServerInfo] = []
         last_diag = ""
         endpoints = (
-            "https://games.roblox.com/v1/private-servers/my-private-servers?privateServersTab=MyPrivateServers&itemsPerPage=50",
-            "https://games.roblox.com/v1/private-servers/my-private-servers?itemsPerPage=25",
-            "https://games.roblox.com/v1/private-servers/my-private-servers",
+            "https://games.roblox.com/v1/private-servers/my-private-servers?privateServersTab=MyPrivateServers&itemsPerPage=100",
+            "https://games.roblox.com/v1/private-servers/my-private-servers?itemsPerPage=50",
+            "https://games.roblox.com/v1/vip-servers/my-private-servers?itemsPerPage=100",
         )
         for base_url in endpoints:
             cursor = ""
@@ -500,6 +529,42 @@ class RobloxClient:
             if ok_endpoint and temp_servers:
                 servers = temp_servers
                 break
+
+        if servers:
+            return servers, last_diag
+
+        # Fallback: query per-place private servers API across known VIP games and filter by owner == me
+        me = await self.get_authenticated_user(cookie)
+        if me is None:
+            return [], last_diag or "Cookie недействителен"
+
+        seen_sids: set[int] = set()
+        for game_name, place_id in KNOWN_VIP_PLACE_IDS.items():
+            url = f"https://games.roblox.com/v1/games/{place_id}/private-servers?itemsPerPage=100"
+            status, data, text, _ = await self._authed_request("GET", url, cookie)
+            last_diag = f"games/{place_id}: HTTP {status}"
+            if status != 200 or not isinstance(data, dict):
+                continue
+            for item in data.get("data", []) or []:
+                owner_obj = item.get("owner") or {}
+                owner_id = owner_obj.get("id") if isinstance(owner_obj, dict) else None
+                if owner_id is None:
+                    owner_id = item.get("ownerUserId")
+                if owner_id != me.user_id:
+                    continue
+                sid = item.get("vipServerId") or item.get("id")
+                if not isinstance(sid, int) or sid in seen_sids:
+                    continue
+                seen_sids.add(sid)
+                servers.append(
+                    RobloxServerInfo(
+                        vip_server_id=sid,
+                        name=game_name,
+                        game_name=game_name,
+                        universe_id=int(item["universeId"]) if isinstance(item.get("universeId"), int) else None,
+                        invite_link=str(item.get("link") or ""),
+                    )
+                )
         return servers, last_diag
 
     async def get_friendship_status(
@@ -731,6 +796,70 @@ class RobloxClient:
             detail=f"PATCH permissions {pst}: {ptxt[:160]}",
             needs_manual=True,
             captcha_required=pcap,
+        )
+
+    async def set_friends_allowed(
+        self,
+        cookie: str,
+        vip_server_id: int,
+        *,
+        allowed: bool = True,
+    ) -> RobloxActionResult:
+        """Toggle `friendsAllowed` on a Roblox VIP server preserving existing members and settings."""
+        if not (cookie or "").strip():
+            return RobloxActionResult(ok=False, action="friends_allowed", detail="Нет cookie", needs_manual=True)
+
+        st, data, txt, cap = await self._authed_request(
+            "GET",
+            f"https://games.roblox.com/v1/vip-servers/{int(vip_server_id)}",
+            cookie,
+        )
+        if st != 200 or not isinstance(data, dict):
+            return RobloxActionResult(
+                ok=False,
+                action="friends_allowed",
+                detail=f"GET vip-server {st}: {txt[:120]}",
+                needs_manual=True,
+                captcha_required=cap,
+            )
+
+        ids, meta, list_key = self._extract_allowed_user_ids(data)
+        if "friendsAllowed" in meta and bool(meta.get("friendsAllowed")) == bool(allowed):
+            return RobloxActionResult(ok=True, action="already_set", detail="Уже включено")
+
+        payload: dict[str, Any] = {
+            "friendsAllowed": bool(allowed),
+            "clanAllowed": bool(meta.get("clanAllowed", False)),
+            list_key: ids,
+        }
+        if data.get("name"):
+            payload["name"] = str(data["name"])
+
+        pst, _, ptxt, pcap = await self._authed_request(
+            "PATCH",
+            f"https://games.roblox.com/v1/vip-servers/{int(vip_server_id)}/permissions",
+            cookie,
+            json_body=payload,
+        )
+        if pst in {200, 204}:
+            return RobloxActionResult(ok=True, action="friends_enabled", detail="Friends Allowed включён")
+
+        # Fallback top-level endpoint variant
+        pst2, _, ptxt2, pcap2 = await self._authed_request(
+            "PATCH",
+            f"https://games.roblox.com/v1/vip-servers/{int(vip_server_id)}",
+            cookie,
+            json_body={"friendsAllowed": bool(allowed)},
+        )
+        if pst2 in {200, 204}:
+            return RobloxActionResult(ok=True, action="friends_enabled", detail="Friends Allowed включён")
+
+        return RobloxActionResult(
+            ok=False,
+            action="friends_allowed",
+            detail=f"PATCH {pst}/{pst2}: {(ptxt or ptxt2)[:120]}",
+            needs_manual=True,
+            captcha_required=pcap or pcap2,
         )
 
     async def regenerate_vip_link(self, cookie: str, vip_server_id: int) -> RobloxActionResult:
@@ -1775,4 +1904,78 @@ class RobloxVipService:
                 created += 1
         bound = self.auto_bind_offers_from_index(lots_index, only_missing=only_missing)
         return created, bound
+
+    async def enable_friends_allowed_everywhere(self) -> dict[str, Any]:
+        """Discover all owned Roblox VIP servers and turn ON `friendsAllowed` on every one."""
+        cookie = self.get_cookie()
+        if not cookie:
+            return {"ok": False, "error": "Roblox cookie не задан!", "total": 0, "enabled": 0, "already": 0, "failed": 0, "captcha": 0}
+
+        found, diag = await self.client.list_my_private_servers(cookie)
+        existing_by_name = {s.name.strip().lower(): s for s in self.store.list_vip_servers()}
+
+        target_sids: list[tuple[str, int]] = []
+        seen_sids: set[int] = set()
+
+        for item in found:
+            seen_sids.add(item.vip_server_id)
+            target_sids.append((item.name, item.vip_server_id))
+            by_id = self.store.get_vip_server_by_roblox_id(item.vip_server_id)
+            by_name = existing_by_name.get(item.name.strip().lower())
+            match = by_id or by_name
+            if match is not None:
+                self.store.create_or_update_vip_server(
+                    server_id=match.id,
+                    name=match.name,
+                    invite_link=item.invite_link or match.invite_link,
+                    vip_server_id=item.vip_server_id,
+                    universe_id=item.universe_id or match.universe_id,
+                    access_mode=match.access_mode,
+                    notes=match.notes,
+                )
+            else:
+                created_srv = self.store.create_or_update_vip_server(
+                    name=item.name,
+                    invite_link=item.invite_link,
+                    vip_server_id=item.vip_server_id,
+                    universe_id=item.universe_id,
+                    access_mode="friend",
+                    notes=item.game_name,
+                )
+                existing_by_name[created_srv.name.strip().lower()] = created_srv
+
+        for srv in self.store.list_vip_servers():
+            if srv.vip_server_id and srv.vip_server_id not in seen_sids:
+                seen_sids.add(srv.vip_server_id)
+                target_sids.append((srv.name, srv.vip_server_id))
+
+        enabled = 0
+        already = 0
+        failed = 0
+        captcha = 0
+        errors: list[str] = []
+        for sname, sid in target_sids:
+            res = await self.client.set_friends_allowed(cookie, sid, allowed=True)
+            if res.ok:
+                if res.action == "already_set":
+                    already += 1
+                else:
+                    enabled += 1
+            else:
+                failed += 1
+                if res.captcha_required:
+                    captcha += 1
+                errors.append(f"{sname}: {res.detail}")
+            await asyncio.sleep(0.15)
+
+        return {
+            "ok": bool(target_sids),
+            "diag": diag,
+            "total": len(target_sids),
+            "enabled": enabled,
+            "already": already,
+            "failed": failed,
+            "captcha": captcha,
+            "errors": errors[:5],
+        }
 

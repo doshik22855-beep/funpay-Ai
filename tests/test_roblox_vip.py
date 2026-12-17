@@ -991,3 +991,62 @@ def test_vip_squad_friends_cap_kick_and_ai_passthrough(tmp_path: Path) -> None:
     asyncio.run(_run())
     store.close()
 
+
+def test_enable_friends_allowed_everywhere_discovers_via_place_scan_and_patches(tmp_path: Path) -> None:
+    """When my-private-servers is empty, fallback scans KNOWN_VIP_PLACE_IDS, merges DB servers, and enables friendsAllowed."""
+    store = MemoryStore(tmp_path / "vip_friends_all.db")
+    # Existing Fisch server created from lots_index without vip_server_id
+    existing_fisch = store.create_or_update_vip_server(name="Fisch", access_mode="friend")
+
+    patched: list[tuple[str, dict[str, object] | None]] = []
+
+    class _DiscoveryRobloxClient(RobloxClient):
+        async def _authed_request(self, method: str, url: str, cookie: str, *, json_body=None):
+            if "users/authenticated" in url:
+                return 200, {"id": 555, "name": "Slertplay123", "displayName": "Slertplay123"}, "", False
+            if "my-private-servers" in url:
+                return 404, {"errors": []}, "not found", False
+            if "/v1/games/16732694052/private-servers" in url:
+                return (
+                    200,
+                    {
+                        "data": [
+                            {"vipServerId": 70001, "owner": {"id": 555}, "link": "https://roblox.com/share?code=fisch"},
+                            {"vipServerId": 79999, "owner": {"id": 999}, "link": "https://roblox.com/share?code=stranger"},
+                        ]
+                    },
+                    "{}",
+                    False,
+                )
+            if "/v1/games/2753915549/private-servers" in url:
+                return 200, {"data": [{"vipServerId": 70002, "ownerUserId": 555, "link": ""}]}, "{}", False
+            if "/v1/games/" in url and "/private-servers" in url:
+                return 200, {"data": []}, "{}", False
+            if method == "GET" and url.endswith("/v1/vip-servers/70001"):
+                return 200, {"name": "Fisch VIP", "permissions": {"friendsAllowed": False, "clanAllowed": False, "allowedUsers": [11]}}, "{}", False
+            if method == "GET" and url.endswith("/v1/vip-servers/70002"):
+                return 200, {"name": "BF VIP", "permissions": {"friendsAllowed": True, "clanAllowed": False, "allowedUsers": []}}, "{}", False
+            if method == "PATCH":
+                patched.append((url, json_body))
+                return 200, {}, "{}", False
+            return 404, None, "unexpected", False
+
+    svc = RobloxVipService(_make_settings(tmp_path), store, client=_DiscoveryRobloxClient())
+    svc.set_cookie("good_cookie")
+
+    stats = asyncio.run(svc.enable_friends_allowed_everywhere())
+    assert stats["total"] == 2
+    assert stats["enabled"] == 1
+    assert stats["already"] == 1
+    assert stats["failed"] == 0
+    assert len(patched) == 1
+    assert patched[0][0].endswith("/v1/vip-servers/70001/permissions")
+    assert patched[0][1]["friendsAllowed"] is True  # type: ignore[index]
+    assert patched[0][1]["allowedUsers"] == [11]  # type: ignore[index]
+
+    # Existing Fisch row was updated in-place (not duplicated!) with vip_server_id=70001
+    updated_fisch = store.get_vip_server(existing_fisch.id)
+    assert updated_fisch is not None and updated_fisch.vip_server_id == 70001
+    assert len(store.list_vip_servers()) == 2
+    store.close()
+

@@ -805,7 +805,7 @@ class TelegramAssistantBot:
             title = "👥 <b>Последние аренды VIP (все статусы)</b>"
         else:
             rentals = self.assistant.store.list_vip_rentals(
-                statuses=("active", "waiting_nick", "pending_manual", "revoke_failed"),
+                statuses=("active", "waiting_nick", "queued", "pending_manual", "revoke_failed"),
                 limit=15,
             )
             title = "👥 <b>Активные арендаторы VIP</b>"
@@ -814,6 +814,7 @@ class TelegramAssistantBot:
         status_emoji = {
             "active": "🟢",
             "waiting_nick": "✏️",
+            "queued": "⏳",
             "pending_manual": "🚨",
             "expired": "⏹",
             "revoke_failed": "⚠️",

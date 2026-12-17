@@ -12,6 +12,7 @@ from src.config import Settings
 from src.memory_engine import SmartMemoryEngine
 from src.memory_store import MemoryStore
 from src.prompts import SELLER_SYSTEM_PROMPT
+from src.roblox_vip import format_vip_occupancy_summary
 from src.shop_sync import LOTS_CATALOG_SETTING_KEY
 from src.text_sanitizer import sanitize_for_funpay
 
@@ -118,6 +119,10 @@ class FunPayAIAssistant:
         knowledge = _load_shop_knowledge(self.settings.shop_knowledge_path, store=self.store)
         if knowledge:
             parts.append(f"=== База знаний магазина ===\n{knowledge}")
+
+        vip_occupancy = format_vip_occupancy_summary(self.store)
+        if vip_occupancy:
+            parts.append(f"=== Текущая занятость VIP-серверов прямо сейчас ===\n{vip_occupancy}")
 
         if buyer_name:
             parts.append(f"Имя/ник покупателя на FunPay: {buyer_name}")

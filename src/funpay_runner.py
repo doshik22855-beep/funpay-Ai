@@ -1067,6 +1067,16 @@ class FunPayBotRunner:
                                     f"Итог: {res.detail}{extra}",
                                     rental=updated,
                                 )
+                            if self.bridge:
+                                await self.bridge.dispatch_next_queued(server)
+                            else:
+                                next_q = await self.vip.activate_next_queued_rental(server)
+                                if next_q is not None and not self.settings.dry_run:
+                                    q_chat = getattr(next_q.get("rental"), "buyer_chat_id", None)
+                                    q_msg = sanitize_for_funpay(next_q.get("buyer_message", ""))
+                                    if q_chat and q_msg:
+                                        q_cid = int(q_chat) if str(q_chat).isdigit() else q_chat
+                                        await bot.send_message(chat_id=q_cid, text=q_msg)
                         else:
                             failed = self.assistant.store.update_vip_rental(
                                 rental.id,

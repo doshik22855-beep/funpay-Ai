@@ -15,7 +15,7 @@ from aiogram.enums import ParseMode
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from src.config import Settings
-from src.memory_store import MemoryStore, VipRentalRecord
+from src.memory_store import MemoryStore, VipRentalRecord, VipServerRecord
 from src.roblox_vip import RobloxVipService, format_duration_human, format_expiry_msk
 from src.shop_sync import (
     LOTS_CATALOG_SETTING_KEY,
@@ -803,6 +803,23 @@ class FunPayTelegramBridge:
             )
         return updated
 
+    async def dispatch_next_queued(self, server: VipServerRecord) -> None:
+        """Promote and deliver the next queued VIP rental for `server` when a slot frees up."""
+        next_q = await self.vip.activate_next_queued_rental(server)
+        if next_q is None:
+            return
+        q_rental = next_q.get("rental")
+        q_chat = getattr(q_rental, "buyer_chat_id", None)
+        q_msg = sanitize_for_funpay(next_q.get("buyer_message", ""))
+        if q_chat and q_msg:
+            await self.send_funpay_bot_message(q_chat, q_msg)
+        if next_q.get("admin_notice"):
+            await self.notify_vip_event(
+                next_q["admin_notice"],
+                rental=q_rental,
+                show_manual_confirm=bool(next_q.get("needs_manual")),
+            )
+
     async def revoke_vip_rental_admin(self, rental_id: int) -> tuple[VipRentalRecord | None, bool, str]:
         rental = self.store.get_vip_rental_by_id(rental_id)
         if rental is None:
@@ -819,6 +836,7 @@ class FunPayTelegramBridge:
                     rental.buyer_chat_id,
                     f"⏱ Аренда VIP-сервера «{server.name}» завершена. Спасибо за игру!",
                 )
+            await self.dispatch_next_queued(server)
             return updated, True, res.detail
         updated = self.store.update_vip_rental(rental.id, status="revoke_failed", last_error=res.detail)
         return updated, False, res.detail

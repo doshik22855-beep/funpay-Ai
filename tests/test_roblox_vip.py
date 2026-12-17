@@ -797,3 +797,85 @@ def test_real_funpay_newsale_without_event_get_order_page_and_instant_order_nick
     asyncio.run(_run())
     store.close()
 
+
+def test_vip_server_busy_warning_queue_and_ai_occupancy(tmp_path: Path) -> None:
+    """When a place is occupied, AI sees exact МСК expiry, new buyers are warned + queued, and auto-promote on free."""
+    from src.ai_client import AIResponse
+    from src.assistant import FunPayAIAssistant
+    from src.roblox_vip import format_vip_occupancy_summary
+
+    store = MemoryStore(tmp_path / "vip_busy.db")
+    ai_calls: list[list[dict[str, object]]] = []
+
+    class _SpyAI:
+        async def complete(self, messages, **kwargs):
+            ai_calls.append(messages)
+            return AIResponse(text="Сейчас Fisch занят до конца аренды.", model="fake")
+
+    settings = _make_settings(tmp_path)
+    svc = RobloxVipService(settings, store, client=_StubRobloxClient())
+    svc.set_cookie("good_cookie")
+    assistant = FunPayAIAssistant(settings, store, _SpyAI())  # type: ignore[arg-type]
+
+    srv = store.create_or_update_vip_server(name="Fisch", access_mode="friend")
+    store.create_or_update_vip_server(name="Blox Fruits", access_mode="friend")
+    store.set_vip_offer_rule(
+        85476438,
+        server_id=srv.id,
+        duration_hours=12.0,
+        offer_title="🎮 VIP Fisch | ⏱ 12 ЧАСОВ",
+        access_mode="friend",
+    )
+
+    async def _run() -> None:
+        # Buyer 1 rents Fisch and starts playing
+        s1 = await svc.handle_new_sale(
+            order_id="ORD_B1",
+            offer_id=85476438,
+            buyer_name="FirstBuyer",
+            buyer_chat_id="1001",
+            initial_nick="Doshik_228",
+        )
+        assert s1 is not None and s1["rental"].status == "active"
+
+        # AI sees live occupancy showing Fisch is ЗАНЯТ до ... МСК while Blox Fruits is free
+        summary = format_vip_occupancy_summary(store)
+        assert "Fisch: ЗАНЯТ до" in summary
+        await assistant.handle_buyer_message(
+            buyer_key="fp_user:2002",
+            chat_id="2002",
+            buyer_name="SecondBuyer",
+            user_text="привет, свободна ли випка в Fisch?",
+        )
+        sys_prompt = str(ai_calls[0][0]["content"])
+        assert "Текущая занятость VIP-серверов прямо сейчас" in sys_prompt
+        assert "Fisch: ЗАНЯТ до" in sys_prompt
+
+        # Buyer 2 pays for Fisch while Buyer 1 is still active -> queued + warned until МСК time!
+        s2 = await svc.handle_new_sale(
+            order_id="ORD_B2",
+            offer_id=85476438,
+            buyer_name="SecondBuyer",
+            buyer_chat_id="2002",
+        )
+        assert s2 is not None and s2.get("queued") is True
+        assert s2["rental"].status == "queued"
+        assert "занят другим игроком до" in s2["buyer_message"]
+        assert "МСК" in s2["buyer_message"]
+
+        # Buyer 2 sends nick while queued -> stored safely without waiting_nick conflict
+        q_nick = await svc.process_buyer_nick_message(chat_id="2002", text="Doshik_228")
+        assert q_nick is not None
+        assert "сохранён в очередь" in q_nick["buyer_message"]
+
+        # Buyer 1's rental expires and gets revoked -> Buyer 2 is auto-promoted and granted immediately!
+        store.update_vip_rental(s1["rental"].id, expires_at=time.time() - 10, status="expired")
+        promoted = await svc.activate_next_queued_rental(srv)
+        assert promoted is not None
+        assert promoted["rental"].order_id == "ORD_B2"
+        assert promoted["rental"].status == "active"
+        assert "освободился" in promoted["buyer_message"]
+
+    asyncio.run(_run())
+    store.close()
+

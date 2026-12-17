@@ -132,6 +132,51 @@ def format_remaining_human(expires_at: float | None, now: float | None = None) -
     return f"{max(1, mins)}м"
 
 
+def _format_busy_until_phrase(rental: VipRentalRecord, now: float | None = None) -> str:
+    if rental.status == "active" and rental.expires_at is not None:
+        return f"до {format_expiry_msk(rental.expires_at)} (осталось {format_remaining_human(rental.expires_at, now=now)})"
+    return f"прямо сейчас (оформляется аренда на {format_duration_human(rental.duration_hours)})"
+
+
+def format_vip_occupancy_summary(store: MemoryStore, *, now: float | None = None) -> str:
+    """Build live VIP occupancy status string for AI prompts so buyers get accurate availability times."""
+    cur = dt.datetime.now(dt.timezone.utc).timestamp() if now is None else now
+    servers = {s.id: s for s in store.list_vip_servers()}
+    if not servers:
+        return ""
+    rentals = store.list_vip_rentals(
+        statuses=("active", "waiting_nick", "pending_manual", "queued"),
+        limit=200,
+    )
+    busy_by_srv: dict[int, VipRentalRecord] = {}
+    queued_by_srv: dict[int, int] = {}
+    for r in rentals:
+        if r.status == "queued":
+            queued_by_srv[r.server_id] = queued_by_srv.get(r.server_id, 0) + 1
+            continue
+        prev = busy_by_srv.get(r.server_id)
+        if prev is None or (r.status == "active" and prev.status != "active") or (
+            r.expires_at and prev.expires_at and r.expires_at > prev.expires_at
+        ):
+            busy_by_srv[r.server_id] = r
+
+    if not busy_by_srv:
+        return (
+            "Все VIP-серверы сейчас СВОБОДНЫ — покупатель может заходить сразу после оплаты "
+            "(1 игра = 1 личный арендатор)."
+        )
+
+    lines: list[str] = []
+    for srv_id, r in busy_by_srv.items():
+        srv = servers.get(srv_id)
+        name = srv.name if srv else f"#{srv_id}"
+        q_cnt = queued_by_srv.get(srv_id, 0)
+        q_note = f" | в очереди ещё {q_cnt} чел." if q_cnt else ""
+        lines.append(f"- {name}: ЗАНЯТ {_format_busy_until_phrase(r, now=cur)}{q_note}")
+    lines.append("Любая другая игра из VIP-каталога, которой нет в списке выше — сейчас СВОБОДНА.")
+    return "\n".join(lines)
+
+
 def _is_plausible_roblox_username(token: str) -> bool:
     """Validate basic Roblox username syntax (3-20 chars, <=1 underscore, has ASCII letter)."""
     if not (3 <= len(token) <= 20):
@@ -856,6 +901,63 @@ class RobloxVipService:
         mode = self.resolve_mode(server, rule)
         now = dt.datetime.now(dt.timezone.utc).timestamp()
 
+        busy_rental = self.store.get_server_busy_rental(server.id, exclude_chat_id=buyer_chat_id)
+        if busy_rental is not None:
+            dur_str = format_duration_human(total_hours)
+            clean_initial = (initial_nick or "").strip()
+            resolved_initial = (
+                await self.client.resolve_from_message(clean_initial)
+                if clean_initial and mode in {"friend", "whitelist"}
+                else None
+            )
+            rental = self.store.create_vip_rental(
+                order_id=order_id,
+                server_id=server.id,
+                offer_id=offer_id,
+                buyer_name=buyer_name,
+                buyer_chat_id=buyer_chat_id,
+                roblox_username=resolved_initial.username if resolved_initial else "",
+                roblox_user_id=resolved_initial.user_id if resolved_initial else None,
+                access_mode=mode,
+                duration_hours=total_hours,
+                status="queued",
+            )
+            if rental is None:
+                return None
+
+            busy_phrase = _format_busy_until_phrase(busy_rental, now=now)
+            if resolved_initial is not None:
+                nick_line = (
+                    f"\n✅ Ваш ник {resolved_initial.username} уже сохранён — как только сервер освободится, "
+                    "бот сам добавит вас и запустит таймер!"
+                )
+            elif mode in {"friend", "whitelist"}:
+                nick_line = (
+                    "\n✏️ Чтобы бот выдал доступ сразу после освобождения — напишите сюда ваш точный @username в Roblox!"
+                )
+            else:
+                nick_line = "\n🔗 Как только сервер освободится, бот сразу пришлёт свежую VIP-ссылку и запустит таймер!"
+
+            buyer_msg = (
+                f"⏳ Сервер «{server.name}» сейчас занят другим игроком {busy_phrase}.\n"
+                f"Таймер по вашему заказу ({dur_str}) НЕ тикает и начнётся только после реальной выдачи доступа — "
+                f"вы поставлены в очередь!{nick_line}\n"
+                f"Если ждать неудобно — напишите сюда «возврат», продавец без проблем вернёт оплату."
+            )
+            admin_msg = (
+                f"⏳ <b>VIP-сервер «{server.name}» занят — заказ в очереди</b>\n"
+                f"Занят: <b>{busy_phrase}</b>\n"
+                f"Новый покупатель: {buyer_name} ({dur_str}) · Заказ <code>#{order_id}</code>"
+            )
+            return {
+                "rental": rental,
+                "server": server,
+                "buyer_message": buyer_msg,
+                "admin_notice": admin_msg,
+                "needs_manual": False,
+                "queued": True,
+            }
+
         if mode == "link":
             expires = now + (total_hours * 3600.0)
             status = "active" if server.invite_link else "pending_manual"
@@ -974,7 +1076,34 @@ class RobloxVipService:
         """
         rental = self.store.get_waiting_nick_rental(chat_id)
         if rental is None:
-            return None
+            queued = self.store.get_queued_rental_without_nick(chat_id)
+            if queued is None:
+                return None
+            q_server = self.store.get_vip_server(queued.server_id)
+            if q_server is None:
+                return None
+            q_user = await self.client.resolve_from_message(text)
+            if q_user is None:
+                return None
+            updated_q = self.store.update_vip_rental(
+                queued.id,
+                roblox_username=q_user.username,
+                roblox_user_id=q_user.user_id,
+            )
+            busy = self.store.get_server_busy_rental(q_server.id, exclude_chat_id=chat_id)
+            busy_phrase = _format_busy_until_phrase(busy) if busy is not None else "совсем скоро"
+            return {
+                "handled": True,
+                "rental": updated_q,
+                "server": q_server,
+                "buyer_message": (
+                    f"✅ Ник {q_user.username} сохранён в очередь!\n"
+                    f"⏳ Сервер «{q_server.name}» пока занят {busy_phrase} — как только освободится, "
+                    f"бот сам откроет доступ на {format_duration_human(queued.duration_hours)} и запустит таймер."
+                ),
+                "admin_notice": f"📝 Игрок {q_user.username} указал ник для очереди на «{q_server.name}».",
+                "needs_manual": False,
+            }
         server = self.store.get_vip_server(rental.server_id)
         if server is None:
             return None
@@ -1002,6 +1131,80 @@ class RobloxVipService:
             }
 
         return await self._fulfill_rental_for_user(rental, server, user)
+
+    async def activate_next_queued_rental(self, server: VipServerRecord) -> dict[str, Any] | None:
+        """Promote the earliest `queued` rental on `server.id` once the server becomes free."""
+        if self.store.get_server_busy_rental(server.id) is not None:
+            return None
+        queued = self.store.get_next_queued_rental(server.id)
+        if queued is None:
+            return None
+
+        dur_str = format_duration_human(queued.duration_hours)
+        now = dt.datetime.now(dt.timezone.utc).timestamp()
+
+        if queued.access_mode == "link":
+            expires = now + (queued.duration_hours * 3600.0)
+            status = "active" if server.invite_link else "pending_manual"
+            updated = self.store.update_vip_rental(
+                queued.id,
+                status=status,
+                started_at=now if status == "active" else None,
+                expires_at=expires if status == "active" else None,
+            )
+            if server.invite_link:
+                return {
+                    "rental": updated,
+                    "server": server,
+                    "buyer_message": (
+                        f"🎉 Сервер «{server.name}» освободился — ваша очередь подошла!\n"
+                        f"🔗 Ваша ссылка: {server.invite_link}\n"
+                        f"⏱ Доступ запущен на {dur_str} (до {format_expiry_msk(expires)})."
+                        f"{self._bonus_promo_line()}"
+                    ),
+                    "admin_notice": (
+                        f"🚀 <b>Выдана VIP-ссылка из очереди</b>\n"
+                        f"Сервер: <b>{server.name}</b> · Покупатель: {queued.buyer_name} ({dur_str})"
+                    ),
+                    "needs_manual": False,
+                }
+            return {
+                "rental": updated,
+                "server": server,
+                "buyer_message": f"🎉 Сервер «{server.name}» освободился! Продавец сейчас пришлёт вам VIP-ссылку на {dur_str}.",
+                "admin_notice": f"⚠️ Сервер «{server.name}» освободился для очереди #{queued.order_id}, но не указана VIP-ссылка!",
+                "needs_manual": True,
+            }
+
+        if queued.roblox_user_id and queued.roblox_username:
+            user = RobloxUser(
+                user_id=queued.roblox_user_id,
+                username=queued.roblox_username,
+                display_name=queued.roblox_username,
+            )
+            return await self._fulfill_rental_for_user(
+                queued,
+                server,
+                user,
+                prefix_line=f"🎉 Сервер «{server.name}» освободился — ваша очередь подошла!",
+            )
+
+        waiting = self.store.update_vip_rental(queued.id, status="waiting_nick")
+        return {
+            "rental": waiting,
+            "server": server,
+            "buyer_message": (
+                f"🎉 Сервер «{server.name}» освободился — ваша очередь на {dur_str} подошла!\n"
+                f"✏️ Напишите в этот чат ваш точный @username в Roblox (именно логин), "
+                f"и бот сразу откроет вам доступ и запустит таймер."
+                f"{self._bonus_promo_line()}"
+            ),
+            "admin_notice": (
+                f"🚀 <b>Очередь подошла для «{server.name}»</b>\n"
+                f"Покупатель {queued.buyer_name} — запросили его @username в чат."
+            ),
+            "needs_manual": False,
+        }
 
     async def confirm_manual_grant(self, rental_id: int) -> tuple[VipRentalRecord | None, VipServerRecord | None, str]:
         """Confirm manual Roblox grant from Telegram and start countdown timer."""

@@ -1024,8 +1024,8 @@ class MemoryStore:
                     int(server_id),
                     offer_id,
                     buyer_name,
-                    buyer_chat_id,
-                    roblox_username,
+                    buyer_chat_id or "",
+                    roblox_username or "",
                     roblox_user_id,
                     access_mode,
                     float(duration_hours),
@@ -1059,6 +1059,60 @@ class MemoryStore:
             ORDER BY id DESC LIMIT 1;
             """,
             (str(chat_id),),
+        )
+        return self._row_to_vip_rental(row) if row else None
+
+    def get_queued_rental_without_nick(self, chat_id: str) -> VipRentalRecord | None:
+        row = self._fetchone(
+            """
+            SELECT * FROM vip_rentals
+            WHERE buyer_chat_id = ? AND status = 'queued' AND roblox_user_id IS NULL
+            ORDER BY id ASC LIMIT 1;
+            """,
+            (str(chat_id),),
+        )
+        return self._row_to_vip_rental(row) if row else None
+
+    def get_server_busy_rental(
+        self,
+        server_id: int,
+        *,
+        exclude_chat_id: str = "",
+    ) -> VipRentalRecord | None:
+        """Return currently occupying rental (`active`/`waiting_nick`/`pending_manual`) for `server_id`."""
+        if exclude_chat_id:
+            row = self._fetchone(
+                """
+                SELECT * FROM vip_rentals
+                WHERE server_id = ?
+                  AND status IN ('active', 'waiting_nick', 'pending_manual')
+                  AND buyer_chat_id != ?
+                ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, COALESCE(expires_at, 9999999999) DESC, id DESC
+                LIMIT 1;
+                """,
+                (int(server_id), str(exclude_chat_id)),
+            )
+        else:
+            row = self._fetchone(
+                """
+                SELECT * FROM vip_rentals
+                WHERE server_id = ?
+                  AND status IN ('active', 'waiting_nick', 'pending_manual')
+                ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, COALESCE(expires_at, 9999999999) DESC, id DESC
+                LIMIT 1;
+                """,
+                (int(server_id),),
+            )
+        return self._row_to_vip_rental(row) if row else None
+
+    def get_next_queued_rental(self, server_id: int) -> VipRentalRecord | None:
+        row = self._fetchone(
+            """
+            SELECT * FROM vip_rentals
+            WHERE server_id = ? AND status = 'queued'
+            ORDER BY id ASC LIMIT 1;
+            """,
+            (int(server_id),),
         )
         return self._row_to_vip_rental(row) if row else None
 

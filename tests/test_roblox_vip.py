@@ -774,7 +774,7 @@ def test_real_funpay_newsale_without_event_get_order_page_and_instant_order_nick
 
         # 2. When bot.get_order_page returns None, fallback message.chat_identifier + upsert_buyer still succeeds without crash
         fallback_sale = SimpleNamespace(
-            message=SimpleNamespace(chat_identifier=310183119, chat_id=310183119),
+            message=SimpleNamespace(chat_identifier=310183120, chat_id=310183120),
             get_order_preview=lambda: asyncio.sleep(
                 0,
                 result=SimpleNamespace(
@@ -1051,5 +1051,146 @@ def test_enable_friends_allowed_everywhere_discovers_via_place_scan_and_patches(
     updated_fisch = store.get_vip_server(existing_fisch.id)
     assert updated_fisch is not None and updated_fisch.vip_server_id == 70001
     assert len(store.list_vip_servers()) == 2
+    store.close()
+
+
+def test_vip_time_command_upsell_extend_loyalty_and_friend_vacuum(tmp_path: Path) -> None:
+    """Verify `/время` command, exact-price upsell + active extend merge, repeat buyer loyalty, and friend vacuum."""
+    from types import SimpleNamespace
+    from src.ai_client import AIResponse
+    from src.assistant import FunPayAIAssistant
+    from src.bridge import FunPayTelegramBridge, set_chat_human_takeover
+    from src.funpay_runner import FunPayBotRunner
+
+    base = _make_settings(tmp_path)
+    settings = Settings(**{**base.__dict__, "dry_run": False, "debounce_seconds": 0.05})
+    store = MemoryStore(settings.memory_db_path)
+
+    ai_prompts: list[str] = []
+
+    class _SpyAI:
+        async def complete(self, messages, **kwargs):
+            ai_prompts.append(str(messages[0]["content"]))
+            return AIResponse(text="С возвращением! На Fisch?", model="fake")
+
+    sent_fp_messages: list[tuple[object, str]] = []
+    revoked_ids: list[int] = []
+
+    class _VacuumMockRoblox(RobloxClient):
+        async def resolve_usernames(self, usernames: list[str]) -> dict[str, RobloxUser]:
+            if any(u.lower() == "doshik_228" for u in usernames):
+                return {"doshik_228": RobloxUser(user_id=9001, username="Doshik_228", display_name="Doshik")}
+            return {}
+
+        async def get_authenticated_user(self, cookie: str) -> RobloxUser | None:
+            return RobloxUser(user_id=555, username="TwinVipHost", display_name="TwinVipHost")
+
+        async def list_friend_ids(self, cookie: str, my_user_id: int) -> list[int]:
+            return [9001, 9002, 888888]  # 9001=active, 9002=member, 888888=stale stranger
+
+        async def grant_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
+            return RobloxActionResult(ok=True, action="friend_accepted", detail="ok")
+
+        async def revoke_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
+            revoked_ids.append(target_user_id)
+            return RobloxActionResult(ok=True, action="evicted_and_unfriended", detail="evicted")
+
+    class _FakeStorage:
+        async def is_message_sent_by_bot(self, msg_id: int) -> bool:
+            return False
+
+    class _FakeFpBot:
+        initialized = True
+        userid = 999
+        username = "NFDOJFDSFI"
+
+        def __init__(self) -> None:
+            self.storage = _FakeStorage()
+
+        async def send_message(self, chat_id, text: str):
+            sent_fp_messages.append((chat_id, text))
+            return SimpleNamespace(id=700 + len(sent_fp_messages))
+
+        async def get_offers(self, *args, **kwargs):
+            return []
+
+    assistant = FunPayAIAssistant(settings, store, _SpyAI())  # type: ignore[arg-type]
+    bridge = FunPayTelegramBridge(settings, store)
+    bridge.vip = RobloxVipService(settings, store, client=_VacuumMockRoblox())
+    bridge.vip.set_cookie("good_cookie")
+
+    srv = store.create_or_update_vip_server(name="Fisch", access_mode="friend")
+    store.set_vip_offer_rule(101, server_id=srv.id, duration_hours=1.0, offer_title="VIP Fisch 1ч", access_mode="friend")
+    store.set_vip_offer_rule(102, server_id=srv.id, duration_hours=3.0, offer_title="VIP Fisch 3ч", access_mode="friend")
+
+    upsell = bridge.vip.build_expiry_upsell_text(
+        srv.id,
+        [{"offer_id": 101, "price": "2.50 ₽"}, {"offer_id": 102, "price": "5.50 ₽"}],
+    )
+    assert "1 ч. (2.50 ₽)" in upsell and "3 ч. (5.50 ₽)" in upsell
+
+    fp_bot = _FakeFpBot()
+    bridge.attach_funpay_bot(fp_bot)  # type: ignore[arg-type]
+    runner = FunPayBotRunner(settings, assistant, bridge=bridge)
+    runner._last_counterparties_sync = time.time() + 9999
+
+    async def _run() -> None:
+        # 1. No rental -> `/время` politely reports empty
+        assert "нет активной VIP-аренды" in bridge.vip.build_chat_time_status("5050")
+
+        # 2. First sale activates for Buyer (with member 9002)
+        s1 = await bridge.vip.handle_new_sale(
+            order_id="ORD_T1",
+            offer_id=101,
+            buyer_name="ggml4",
+            buyer_chat_id="5050",
+            initial_nick="Doshik_228",
+        )
+        assert s1 is not None and s1["rental"].status == "active"
+        store.add_vip_rental_member(s1["rental"].id, "Kent_2", 9002, status="active")
+
+        # 3. Buying another 3h while active on same server extends directly (+3h -> 4h total!)
+        s_ext = await bridge.vip.handle_new_sale(
+            order_id="ORD_T2",
+            offer_id=102,
+            buyer_name="ggml4",
+            buyer_chat_id="5050",
+        )
+        assert s_ext is not None and s_ext.get("extended") is True
+        assert abs(s_ext["rental"].duration_hours - 4.0) < 0.01
+
+        # 4. `/время` command works in runner even when human_takeover is active
+        set_chat_human_takeover(store, "5050", seconds=900)
+        time_msg = SimpleNamespace(
+            message=SimpleNamespace(
+                id=90001,
+                chat_id=5050,
+                chat_identifier=5050,
+                chat_name="users-999-5050",
+                sender_id=5050,
+                sender_username="ggml4",
+                text="/время",
+                image_url=None,
+            )
+        )
+        await runner.on_new_message(time_msg, fp_bot)  # type: ignore[arg-type]
+        await asyncio.sleep(0.15)
+        assert any("VIP «Fisch»" in t and "Осталось:" in t and "Doshik_228" in t and "Kent_2" in t for _, t in sent_fp_messages)
+
+        # 5. Repeat-buyer loyalty recognition in AI prompt
+        await assistant.handle_buyer_message(
+            buyer_key="fp_user:5050",
+            chat_id="5050",
+            buyer_name="ggml4",
+            user_text="привет, хочу снова поиграть",
+        )
+        assert any("Постоянный покупатель" in p and "ggml4" in p for p in ai_prompts)
+
+        # 6. Friend vacuum deletes stale 888888 ONLY, sparing active 9001 and member 9002
+        v_stats = await bridge.vip.cleanup_stale_friends()
+        assert v_stats["removed"] == 1
+        assert revoked_ids == [888888]
+
+    asyncio.run(_run())
     store.close()
 

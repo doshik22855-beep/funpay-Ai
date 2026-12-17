@@ -791,6 +791,56 @@ class MemoryStore:
             for r in rows
         ]
 
+    def get_buyer_loyalty_summary(self, buyer_key: str, buyer_name: str = "") -> tuple[int, str]:
+        """Return `(past_orders_count, latest_title)` from sales and VIP rentals."""
+        clean_name = (buyer_name or "").strip().lower()
+        chat_id = ""
+        row_b = self._fetchone("SELECT username, last_chat_id FROM buyers WHERE buyer_key = ? LIMIT 1;", (buyer_key,))
+        if row_b:
+            if not clean_name and row_b["username"]:
+                clean_name = str(row_b["username"]).strip().lower()
+            chat_id = str(row_b["last_chat_id"] or "").strip()
+
+        seen_orders: set[str] = set()
+        latest_title = ""
+        latest_ts = -1.0
+
+        if clean_name:
+            s_rows = self._fetchall(
+                "SELECT order_id, title, created_at FROM sales_events WHERE LOWER(buyer_name) = ? ORDER BY created_at DESC LIMIT 20;",
+                (clean_name,),
+            )
+            for r in s_rows:
+                oid = str(r["order_id"] or "")
+                if oid:
+                    seen_orders.add(oid)
+                ts = float(r["created_at"] or 0.0)
+                if ts > latest_ts and r["title"]:
+                    latest_ts = ts
+                    latest_title = str(r["title"])
+
+        if chat_id or clean_name:
+            v_rows = self._fetchall(
+                """
+                SELECT r.order_id, r.created_at, s.name AS srv_name
+                FROM vip_rentals r
+                LEFT JOIN vip_servers s ON s.id = r.server_id
+                WHERE (? != '' AND r.buyer_chat_id = ?) OR (? != '' AND LOWER(r.buyer_name) = ?)
+                ORDER BY r.created_at DESC LIMIT 20;
+                """,
+                (chat_id, chat_id, clean_name, clean_name),
+            )
+            for r in v_rows:
+                oid = str(r["order_id"] or "")
+                if oid:
+                    seen_orders.add(oid)
+                ts = float(r["created_at"] or 0.0)
+                if ts > latest_ts and r["srv_name"]:
+                    latest_ts = ts
+                    latest_title = f"VIP {r['srv_name']}"
+
+        return len(seen_orders), latest_title
+
     def record_sale(
         self,
         *,
@@ -1126,6 +1176,25 @@ class MemoryStore:
             (str(chat_id),),
         )
         return self._row_to_vip_rental(row) if row else None
+
+    def list_vip_rentals_by_chat(
+        self,
+        chat_id: str,
+        *,
+        statuses: tuple[str, ...] | None = None,
+    ) -> list[VipRentalRecord]:
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            rows = self._fetchall(
+                f"SELECT * FROM vip_rentals WHERE buyer_chat_id = ? AND status IN ({placeholders}) ORDER BY id ASC;",
+                (str(chat_id), *statuses),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM vip_rentals WHERE buyer_chat_id = ? ORDER BY id ASC;",
+                (str(chat_id),),
+            )
+        return [self._row_to_vip_rental(r) for r in rows]
 
     def get_active_rental_by_chat(self, chat_id: str) -> VipRentalRecord | None:
         row = self._fetchone(

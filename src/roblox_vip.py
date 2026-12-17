@@ -585,6 +585,21 @@ class RobloxClient:
             return str(items[0].get("status") or "")
         return None
 
+    async def list_friend_ids(self, cookie: str, my_user_id: int) -> list[int]:
+        """List all Roblox friend userIds currently connected to the twin account."""
+        status, data, _, _ = await self._authed_request(
+            "GET",
+            f"https://friends.roblox.com/v1/users/{int(my_user_id)}/friends",
+            cookie,
+        )
+        if status != 200 or not isinstance(data, dict):
+            return []
+        ids: list[int] = []
+        for item in data.get("data") or []:
+            if isinstance(item, dict) and isinstance(item.get("id"), int):
+                ids.append(int(item["id"]))
+        return ids
+
     async def grant_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
         """Accept incoming friend request if present, otherwise send friend request."""
         if not (cookie or "").strip():
@@ -1158,6 +1173,7 @@ class RobloxVipService:
                 f"{extra}{manual_line}{link_line}\n"
                 f"⏱ Аренда запущена на {dur_str} (до {format_expiry_msk(expires)})."
                 f"{friends_hint}"
+                f"\n⏱ Проверить остаток времени: команда /время"
                 f"{self._bonus_promo_line()}"
             )
             friends_adm = f"\nКенты: {', '.join(added_friends)}" if added_friends else ""
@@ -1236,13 +1252,40 @@ class RobloxVipService:
         if server is None:
             return None
         existing = self.store.get_vip_rental_by_order(order_id)
-        if existing is not None:
+        if existing is not None or self.store.get_setting(f"vip_merged_order_{order_id}"):
             return None
 
         qty = max(1, int(quantity))
         total_hours = rule.duration_hours * qty
         mode = self.resolve_mode(server, rule)
         now = dt.datetime.now(dt.timezone.utc).timestamp()
+
+        # If this buyer ALREADY has an active rental on the exact same server -> glue new hours right onto it!
+        same_active = self.store.get_active_rental_by_chat(buyer_chat_id)
+        if same_active is not None and same_active.server_id == server.id:
+            dur_str = format_duration_human(total_hours)
+            extended = self.store.extend_vip_rental(same_active.id, total_hours, mark_review_bonus=False)
+            if extended is None:
+                return None
+            self.store.set_setting(f"vip_merged_order_{order_id}", str(same_active.id))
+            exp_str = format_expiry_msk(extended.expires_at)
+            rem_str = format_remaining_human(extended.expires_at, now=now)
+            return {
+                "rental": extended,
+                "server": server,
+                "buyer_message": (
+                    f"🔥 Продление VIP «{server.name}» по заказу #{order_id} засчитано!\n"
+                    f"⏱ Добавили ещё +{dur_str} прямо к вашей текущей аренде (итого осталось {rem_str}, до {exp_str}) — "
+                    f"играть можно дальше без кика!{self._bonus_promo_line()}"
+                ),
+                "admin_notice": (
+                    f"⏱ <b>Авто-продление VIP «{server.name}» (+{dur_str})</b>\n"
+                    f"Игрок: <b>{extended.roblox_username or buyer_name}</b> · Заказ <code>#{order_id}</code>\n"
+                    f"Новый срок: до {exp_str}"
+                ),
+                "needs_manual": False,
+                "extended": True,
+            }
 
         busy_rental = self.store.get_server_busy_rental(server.id, exclude_chat_id=buyer_chat_id)
         if busy_rental is not None:
@@ -1705,6 +1748,10 @@ class RobloxVipService:
             return None
 
         rental = self.store.get_vip_rental_by_order(order_id)
+        if rental is None:
+            merged_id = self.store.get_setting(f"vip_merged_order_{order_id}", "").strip()
+            if merged_id.isdigit():
+                rental = self.store.get_vip_rental_by_id(int(merged_id))
         if rental is None or rental.review_bonus_granted:
             return None
         if rental.status == "waiting_nick" or rental.status == "pending_manual":
@@ -1992,4 +2039,148 @@ class RobloxVipService:
             "captcha": captcha,
             "errors": errors[:5],
         }
+
+    def build_expiry_upsell_text(self, server_id: int, lots_index: list[dict[str, Any]]) -> str:
+        """Build exact duration+price upsell options for `server_id` to append to the 10-min warning."""
+        price_by_oid: dict[int, str] = {}
+        for item in lots_index:
+            oid = item.get("offer_id")
+            if oid:
+                price_by_oid[int(oid)] = str(item.get("price") or "").strip()
+
+        rules = [r for r in self.store.list_vip_offer_rules() if r.server_id == int(server_id)]
+        if not rules:
+            return ""
+        rules.sort(key=lambda r: r.duration_hours)
+
+        tiers: list[str] = []
+        seen_hrs: set[float] = set()
+        for r in rules:
+            if r.duration_hours in seen_hrs or r.duration_hours > 24:
+                continue
+            seen_hrs.add(r.duration_hours)
+            p = price_by_oid.get(r.offer_id, "")
+            dur_lbl = format_duration_human(r.duration_hours)
+            tiers.append(f"{dur_lbl} ({p})" if p else dur_lbl)
+        if not tiers:
+            return ""
+        return (
+            "\n🔥 Продлить без кика (часы сразу приклеятся к текущему таймеру): "
+            + " · ".join(tiers[:4])
+        )
+
+    def build_chat_time_status(self, chat_id: str, *, now: float | None = None) -> str:
+        """Format live remaining VIP rental time and queue ETA for `/время` in buyer's chat."""
+        cur = dt.datetime.now(dt.timezone.utc).timestamp() if now is None else now
+        rentals = self.store.list_vip_rentals_by_chat(
+            chat_id,
+            statuses=("active", "waiting_nick", "pending_manual", "queued"),
+        )
+        if not rentals:
+            return (
+                "⏱ Сейчас у вас нет активной VIP-аренды в этом чате.\n"
+                "Чтобы арендовать сервер на 1ч / 3ч / 12ч / 24ч — выберите нужную игру в лотах профиля!"
+            )
+
+        servers = {s.id: s for s in self.store.list_vip_servers()}
+        blocks: list[str] = []
+        for r in rentals:
+            srv = servers.get(r.server_id)
+            sname = srv.name if srv else f"#{r.server_id}"
+            dur_str = format_duration_human(r.duration_hours)
+
+            if r.status == "active":
+                rem_str = format_remaining_human(r.expires_at, now=cur)
+                exp_str = format_expiry_msk(r.expires_at)
+                members = self.store.list_vip_rental_members(r.id)
+                all_nicks = [n for n in [r.roblox_username, *(m.roblox_username for m in members)] if n]
+                squad_line = (
+                    f"\n👥 Игроки ({len(all_nicks)}/{MAX_PLAYERS_PER_RENTAL}): {', '.join(all_nicks)}"
+                    if all_nicks
+                    else ""
+                )
+                bonus_h = self.get_review_bonus_hours()
+                if r.review_bonus_granted:
+                    bon_line = "\n🎁 Бонус +1ч за отзыв: уже начислен ✅"
+                elif bonus_h > 0:
+                    bon_line = f"\n🎁 Бонус +{format_duration_human(bonus_h)} за отзыв 5★: ещё доступен!"
+                else:
+                    bon_line = ""
+                blocks.append(
+                    f"🎮 VIP «{sname}» (заказ #{r.order_id})\n"
+                    f"⏱ Осталось: {rem_str} (до {exp_str}){squad_line}{bon_line}"
+                )
+            elif r.status == "queued":
+                busy = self.store.get_server_busy_rental(r.server_id, exclude_chat_id=chat_id)
+                if busy is not None:
+                    eta_str, ahead = _format_busy_eta_phrase(
+                        self.store,
+                        r.server_id,
+                        busy,
+                        before_rental_id=r.id,
+                        now=cur,
+                    )
+                    pos = ahead + 1
+                else:
+                    eta_str = "совсем скоро"
+                    pos = 1
+                nick_txt = r.roblox_username or "пока не указан (напишите @username в чат)"
+                blocks.append(
+                    f"⏳ Очередь №{pos} на «{sname}» ({dur_str}, заказ #{r.order_id})\n"
+                    f"🕒 Освободится ориентировочно {eta_str}\n"
+                    f"👤 Ник: {nick_txt}"
+                )
+            elif r.status == "waiting_nick":
+                blocks.append(
+                    f"✏️ VIP «{sname}» ({dur_str}, заказ #{r.order_id}) — ждём ваш точный @username в Roblox! "
+                    f"Таймер ещё не начинался."
+                )
+            else:
+                blocks.append(
+                    f"⏳ VIP «{sname}» ({dur_str}, заказ #{r.order_id}) — продавец подтверждает доступ, таймер запустится сразу после выдачи."
+                )
+
+        return "\n\n".join(blocks)
+
+    async def cleanup_stale_friends(self, *, max_removals: int = 15) -> dict[str, int]:
+        """Remove lingering Roblox friends that have no active, pending, or queued VIP rental."""
+        cookie = self.get_cookie()
+        if not cookie:
+            return {"checked": 0, "removed": 0, "skipped": 0}
+        me = await self.client.get_authenticated_user(cookie)
+        if me is None:
+            return {"checked": 0, "removed": 0, "skipped": 0}
+
+        friend_ids = await self.client.list_friend_ids(cookie, me.user_id)
+        if not friend_ids:
+            return {"checked": 0, "removed": 0, "skipped": 0}
+
+        now = dt.datetime.now(dt.timezone.utc).timestamp()
+        protected: set[int] = {me.user_id}
+        active_rentals = self.store.list_vip_rentals(
+            statuses=("active", "waiting_nick", "pending_manual", "queued"),
+            limit=300,
+        )
+        for r in active_rentals:
+            if r.roblox_user_id is not None:
+                protected.add(r.roblox_user_id)
+            for m in self.store.list_vip_rental_members(r.id):
+                protected.add(m.roblox_user_id)
+
+        # Also keep recently expired (<10m) to avoid racing with in-flight revocation
+        for r in self.store.list_vip_rentals(statuses=("expired", "revoked"), limit=100):
+            if (now - r.updated_at) < 600:
+                if r.roblox_user_id is not None:
+                    protected.add(r.roblox_user_id)
+                for m in self.store.list_vip_rental_members(r.id):
+                    protected.add(m.roblox_user_id)
+
+        stale = [uid for uid in friend_ids if uid not in protected][:max_removals]
+        removed = 0
+        for uid in stale:
+            res = await self.client.revoke_friend(cookie, uid)
+            if res.ok:
+                removed += 1
+            await asyncio.sleep(0.35)
+        return {"checked": len(friend_ids), "removed": removed, "skipped": len(friend_ids) - len(stale)}
 

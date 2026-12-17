@@ -110,6 +110,7 @@ class FunPayAIAssistant:
     def _build_system_prompt(
         self,
         *,
+        buyer_key: str = "",
         buyer_name: str,
         memory_block: str,
         lot_context: str | None,
@@ -126,6 +127,16 @@ class FunPayAIAssistant:
 
         if buyer_name:
             parts.append(f"Имя/ник покупателя на FunPay: {buyer_name}")
+
+        if buyer_key or buyer_name:
+            orders_cnt, last_title = self.store.get_buyer_loyalty_summary(buyer_key, buyer_name)
+            if orders_cnt >= 1:
+                last_note = f", последнее: «{last_title}»" if last_title else ""
+                parts.append(
+                    f"=== Постоянный покупатель ===\n"
+                    f"Покупатель {buyer_name or 'клиент'} уже покупал у нас раньше (заказов: {orders_cnt}{last_note}). "
+                    f"Поприветствуй по-свойски как постоянного клиента (можно коротко спросить: «На ту же игру или другую?»)."
+                )
 
         if lot_context:
             parts.append(f"Контекст товара/заказа: {lot_context}")
@@ -192,6 +203,7 @@ class FunPayAIAssistant:
         )
 
         system_prompt = self._build_system_prompt(
+            buyer_key=buyer_key,
             buyer_name=buyer_name,
             memory_block=retrieved.format_for_prompt(),
             lot_context=lot_context,

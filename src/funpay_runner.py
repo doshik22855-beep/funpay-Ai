@@ -677,6 +677,50 @@ class FunPayBotRunner:
         except Exception as exc:
             logger.debug("Could not process NewReviewEvent: %s", exc)
 
+    async def _deliver_vip_chat_payload(
+        self,
+        *,
+        bot: Bot,
+        batch: _PendingBatch,
+        chat_key: str,
+        buyer_key: str,
+        buyer_name: str,
+        combined_text: str,
+        msg_ids: list[int],
+        reply_body: str,
+    ) -> None:
+        self.assistant.store.upsert_buyer(
+            buyer_key,
+            username=buyer_name,
+            user_id=batch.sender_id,
+            chat_id=chat_key,
+        )
+        self.assistant.store.add_message(
+            buyer_key=buyer_key,
+            chat_id=chat_key,
+            role="user",
+            text=combined_text,
+            sender_name=buyer_name,
+            funpay_msg_id=msg_ids[0] if msg_ids else None,
+        )
+        if reply_body:
+            if self.settings.dry_run:
+                logger.info("[DRY_RUN] VIP reply to %s:\n%s", buyer_name, reply_body)
+            else:
+                try:
+                    sent = await bot.send_message(chat_id=batch.chat_id, text=reply_body)
+                    if sent is not None:
+                        self._last_sender_by_chat[chat_key] = (bot.userid, bot.username or "")
+                except Exception as exc:
+                    logger.warning("Failed to send VIP reply to %s: %s", chat_key, exc)
+            self.assistant.store.add_message(
+                buyer_key=buyer_key,
+                chat_id=chat_key,
+                role="assistant",
+                sender_name=self.settings.funpay_reply_prefix,
+                text=reply_body,
+            )
+
     async def _flush_batch(self, bot: Bot, chat_key: str) -> None:
         await asyncio.sleep(self.settings.debounce_seconds)
 
@@ -721,6 +765,21 @@ class FunPayBotRunner:
             paused = bool(self.bridge and self.bridge.paused)
             takeover_rem = get_chat_takeover_remaining(self.assistant.store, chat_key)
 
+            # Buyer `/время` command returns live remaining VIP time & queue ETA immediately
+            if combined_text and not paused and re.fullmatch(r"[/!](?:время|time)", combined_text.strip(), re.IGNORECASE):
+                status_text = sanitize_for_funpay(self.vip.build_chat_time_status(chat_key))
+                await self._deliver_vip_chat_payload(
+                    bot=bot,
+                    batch=batch,
+                    chat_key=chat_key,
+                    buyer_key=buyer_key,
+                    buyer_name=buyer_name,
+                    combined_text=combined_text,
+                    msg_ids=msg_ids,
+                    reply_body=status_text,
+                )
+                return
+
             # Paid VIP waiting_nick delivery stays active even if the owner replied manually pre-sale.
             if combined_text:
                 vip_nick_res = await self.vip.process_buyer_nick_message(
@@ -728,38 +787,17 @@ class FunPayBotRunner:
                     text=combined_text,
                 )
                 if vip_nick_res is not None:
-                    self.assistant.store.upsert_buyer(
-                        buyer_key,
-                        username=buyer_name,
-                        user_id=batch.sender_id,
-                        chat_id=chat_key,
-                    )
-                    self.assistant.store.add_message(
-                        buyer_key=buyer_key,
-                        chat_id=chat_key,
-                        role="user",
-                        text=combined_text,
-                        sender_name=buyer_name,
-                        funpay_msg_id=msg_ids[0] if msg_ids else None,
-                    )
                     reply_body = sanitize_for_funpay(vip_nick_res.get("buyer_message", ""))
-                    if reply_body:
-                        if self.settings.dry_run:
-                            logger.info("[DRY_RUN] VIP nick reply to %s:\n%s", buyer_name, reply_body)
-                        else:
-                            try:
-                                sent = await bot.send_message(chat_id=batch.chat_id, text=reply_body)
-                                if sent is not None:
-                                    self._last_sender_by_chat[chat_key] = (bot.userid, bot.username or "")
-                            except Exception as exc:
-                                logger.warning("Failed to send VIP nick reply to %s: %s", chat_key, exc)
-                        self.assistant.store.add_message(
-                            buyer_key=buyer_key,
-                            chat_id=chat_key,
-                            role="assistant",
-                            sender_name=self.settings.funpay_reply_prefix,
-                            text=reply_body,
-                        )
+                    await self._deliver_vip_chat_payload(
+                        bot=bot,
+                        batch=batch,
+                        chat_key=chat_key,
+                        buyer_key=buyer_key,
+                        buyer_name=buyer_name,
+                        combined_text=combined_text,
+                        msg_ids=msg_ids,
+                        reply_body=reply_body,
+                    )
                     if self.bridge and vip_nick_res.get("admin_notice"):
                         await self.bridge.notify_vip_event(
                             vip_nick_res["admin_notice"],
@@ -1044,6 +1082,7 @@ class FunPayBotRunner:
 
                 try:
                     to_remind, to_expire = await self.vip.find_due_events()
+                    lots_idx = load_lots_index(self.assistant.store) if to_remind else []
                     for rental, server in to_remind:
                         self.assistant.store.update_vip_rental(rental.id, reminded_at=time.time())
                         if rental.buyer_chat_id:
@@ -1051,9 +1090,10 @@ class FunPayBotRunner:
                             rem_hint = ""
                             if not rental.review_bonus_granted and bonus_h > 0:
                                 rem_hint = f"\n🎁 Успейте оставить отзыв 5★ прямо сейчас — бот сразу добавит +{format_duration_human(bonus_h)} к таймеру!"
+                            upsell_line = self.vip.build_expiry_upsell_text(server.id, lots_idx)
                             msg = (
                                 f"⏳ Напоминание: ваша аренда VIP-сервера «{server.name}» скоро заканчивается! "
-                                f"Если хотите продлить — оформите новый заказ.{rem_hint}"
+                                f"Проверить остаток можно командой /время.{upsell_line}{rem_hint}"
                             )
                             if self.bridge:
                                 await self.bridge.send_funpay_bot_message(rental.buyer_chat_id, msg)
@@ -1133,6 +1173,23 @@ class FunPayBotRunner:
                                     )
                         except Exception:
                             pass
+
+                # Daily friend-list vacuum (every 6h): remove lingering expired contacts safely
+                if cookie:
+                    raw_vc = self.assistant.store.get_setting("vip_friends_cleanup_ts", "0")
+                    last_vc = float(raw_vc) if raw_vc.replace(".", "", 1).isdigit() else 0.0
+                    if time.time() - last_vc >= 21600:
+                        self.assistant.store.set_setting("vip_friends_cleanup_ts", str(int(time.time())))
+                        try:
+                            clean_stats = await self.vip.cleanup_stale_friends()
+                            if clean_stats["removed"] > 0:
+                                logger.info(
+                                    "🧹 Авто-пылесос друзей Roblox: удалено %d зависших (всего было %d)",
+                                    clean_stats["removed"],
+                                    clean_stats["checked"],
+                                )
+                        except Exception as exc:
+                            logger.debug("Friends cleanup tick failed: %s", exc)
 
         monitor_task = asyncio.create_task(_smart_monitor_loop())
 

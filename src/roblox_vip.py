@@ -295,29 +295,38 @@ class RobloxClient:
         )
 
     async def list_my_private_servers(self, cookie: str) -> list[RobloxServerInfo]:
-        """List private servers owned by the authenticated Roblox account."""
-        status, data, _, _ = await self._authed_request(
-            "GET",
-            "https://games.roblox.com/v1/private-servers/my-private-servers?itemsPerPage=50",
-            cookie,
-        )
-        if status != 200 or not isinstance(data, dict):
-            return []
+        """List private servers owned by the authenticated Roblox account (with pagination)."""
         servers: list[RobloxServerInfo] = []
-        for item in data.get("data", []) or []:
-            sid = item.get("vipServerId") or item.get("id")
-            if not isinstance(sid, int):
-                continue
-            game = item.get("game") or {}
-            servers.append(
-                RobloxServerInfo(
-                    vip_server_id=sid,
-                    name=str(item.get("name") or game.get("name") or f"VIP #{sid}"),
-                    game_name=str(game.get("name") or ""),
-                    universe_id=int(game["universeId"]) if isinstance(game.get("universeId"), int) else None,
-                    invite_link=str(item.get("link") or ""),
+        cursor = ""
+        for _ in range(5):
+            url = "https://games.roblox.com/v1/private-servers/my-private-servers?itemsPerPage=100"
+            if cursor:
+                url += f"&cursor={cursor}"
+            status, data, _, _ = await self._authed_request("GET", url, cookie)
+            if status != 200 or not isinstance(data, dict):
+                break
+            for item in data.get("data", []) or []:
+                sid = item.get("vipServerId") or item.get("id")
+                if not isinstance(sid, int):
+                    continue
+                game = item.get("game") or {}
+                raw_game = str(game.get("name") or "").strip()
+                clean_game = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", raw_game).strip()
+                clean_game = re.sub(r"\s+", " ", clean_game)
+                raw_srv_name = str(item.get("name") or "").strip()
+                display_name = clean_game or raw_game or raw_srv_name or f"VIP #{sid}"
+                servers.append(
+                    RobloxServerInfo(
+                        vip_server_id=sid,
+                        name=display_name,
+                        game_name=raw_game,
+                        universe_id=int(game["universeId"]) if isinstance(game.get("universeId"), int) else None,
+                        invite_link=str(item.get("link") or ""),
+                    )
                 )
-            )
+            cursor = str(data.get("nextPageCursor") or "").strip()
+            if not cursor:
+                break
         return servers
 
     async def get_friendship_status(
@@ -1084,6 +1093,13 @@ class RobloxVipService:
         if not servers or not lots_index:
             return 0
         has_cookie = bool(self.get_cookie())
+        noise_words = {"vip", "вип", "server", "сервер", "roblox", "upd", "update", "new", "event", "christmas", "winter"}
+        aliases = {
+            "your bizarre adventure": "yba",
+            "tower defense simulator": "tds",
+            "murder mystery 2": "mm2",
+            "brookhaven rp": "brookhaven",
+        }
         bound_count = 0
         for item in lots_index:
             oid_raw = item.get("offer_id")
@@ -1093,14 +1109,23 @@ class RobloxVipService:
             title = str(item.get("title") or "")
             sub_name = str(item.get("sub_name") or "")
             hay = f"{title} {sub_name}".lower()
+            for k, v in aliases.items():
+                if v in hay and k not in hay:
+                    hay += f" {k}"
             if "vip" not in hay and "вип" not in hay and "приват" not in hay:
                 continue
 
             best_srv = None
             best_score = 0
             for srv in servers:
-                s_low = re.sub(r"\b(vip|вип|server|сервер)\b", " ", srv.name.lower())
-                tokens = [t for t in re.split(r"[\s/|,\-–—]+", s_low) if len(t) >= 3]
+                s_clean = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", srv.name.lower())
+                for k, v in aliases.items():
+                    if v in s_clean and k not in s_clean:
+                        s_clean += f" {k}"
+                tokens = [
+                    tok for tok in re.findall(r"[a-zа-я0-9]+", s_clean)
+                    if len(tok) >= 2 and tok not in noise_words
+                ]
                 if not tokens:
                     continue
                 hits = sum(1 for tok in tokens if re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", hay))

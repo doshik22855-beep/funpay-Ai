@@ -284,19 +284,21 @@ def test_quantity_multiplier_and_post_expiry_review_bonus(tmp_path: Path) -> Non
 
 def test_auto_bind_offers_from_index(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path / "vip4.db")
-    srv_bf = store.create_or_update_vip_server(name="Blox Fruits", invite_link="https://rbx.test/bf")
-    srv_fisch = store.create_or_update_vip_server(name="Fisch", invite_link="https://rbx.test/fisch")
+    srv_bf = store.create_or_update_vip_server(name="[UPD 25] 🍎 Blox Fruits", invite_link="https://rbx.test/bf")
+    srv_fisch = store.create_or_update_vip_server(name="[🎄] Fisch", invite_link="https://rbx.test/fisch")
+    srv_yba = store.create_or_update_vip_server(name="Your Bizarre Adventure", invite_link="https://rbx.test/yba")
     svc = RobloxVipService(_make_settings(tmp_path), store, client=_StubRobloxClient())
     svc.set_cookie("good_cookie")
 
     lots = [
-        {"offer_id": 101, "title": "VIP СЕРВЕР Blox Fruits | 1 час", "sub_name": "Roblox / Blox Fruits"},
-        {"offer_id": 102, "title": "VIP СЕРВЕР Blox Fruits | 3 часа", "sub_name": "Roblox / Blox Fruits"},
-        {"offer_id": 103, "title": "ВИП сервер Fisch | 24 часа", "sub_name": "Roblox / Fisch"},
+        {"offer_id": 101, "title": "🎮 VIP Blox Fruits | ⏱ 1 ЧАС", "sub_name": "Roblox / Blox Fruits"},
+        {"offer_id": 102, "title": "🎮 VIP Blox Fruits | ⏱ 3 ЧАСА", "sub_name": "Roblox / Blox Fruits"},
+        {"offer_id": 103, "title": "🎮 VIP Fisch | ⏱ 24 ЧАСА", "sub_name": "Roblox / Fisch"},
+        {"offer_id": 105, "title": "🎮 VIP YBA | ⏱ 1 ЧАС", "sub_name": "Roblox / YBA"},
         {"offer_id": 104, "title": "Гайд по FPS Roblox", "sub_name": "Roblox / Прочее"},
     ]
     count = svc.auto_bind_offers_from_index(lots)
-    assert count == 3
+    assert count == 4
 
     r1 = store.get_vip_offer_rule(101)
     assert r1 is not None and r1.server_id == srv_bf.id and r1.duration_hours == 1.0 and r1.access_mode == "friend"
@@ -304,5 +306,7 @@ def test_auto_bind_offers_from_index(tmp_path: Path) -> None:
     assert r2 is not None and r2.server_id == srv_bf.id and r2.duration_hours == 3.0 and r2.access_mode == "friend"
     r3 = store.get_vip_offer_rule(103)
     assert r3 is not None and r3.server_id == srv_fisch.id and r3.duration_hours == 24.0 and r3.access_mode == "friend"
+    r5 = store.get_vip_offer_rule(105)
+    assert r5 is not None and r5.server_id == srv_yba.id and r5.duration_hours == 1.0 and r5.access_mode == "friend"
     assert store.get_vip_offer_rule(104) is None
     store.close()

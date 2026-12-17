@@ -192,7 +192,7 @@ async def publish_lots(games: list[str], *, dry_run: bool) -> None:
             fields = await bot.get_offer_fields(SubcategoryType.OFFERS, item.sub_id)
             fields.fields_dict["active"] = "on"
             fields.fields_dict["price"] = f"{price:.2f}"
-            fields.fields_dict["amount"] = "100"
+            fields.fields_dict["amount"] = "10000"
             fields.fields_dict["fields[type]"] = _pick_type_option(fields.raw_source)
             if "fields[method]" in fields.fields_dict:
                 fields.fields_dict["fields[method]"] = _pick_method_option(fields.raw_source)

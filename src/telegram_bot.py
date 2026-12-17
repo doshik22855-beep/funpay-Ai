@@ -1810,17 +1810,20 @@ class TelegramAssistantBot:
                             invite_link=item.invite_link,
                             vip_server_id=item.vip_server_id,
                             universe_id=item.universe_id,
-                            access_mode="whitelist",
+                            access_mode="friend",
+                            notes=item.game_name,
                         )
                         imported += 1
-                    elif item.invite_link and not existing.invite_link:
+                    else:
+                        new_name = item.name if (item.name and item.name.lower() not in {"vip", "vip server", "private server"}) else existing.name
                         self.assistant.store.create_or_update_vip_server(
                             server_id=existing.id,
-                            name=existing.name,
-                            invite_link=item.invite_link,
+                            name=new_name,
+                            invite_link=item.invite_link or existing.invite_link,
                             vip_server_id=existing.vip_server_id,
-                            universe_id=existing.universe_id,
-                            access_mode=existing.access_mode,
+                            universe_id=item.universe_id or existing.universe_id,
+                            access_mode="friend" if existing.access_mode == "whitelist" else existing.access_mode,
+                            notes=item.game_name or existing.notes,
                         )
                 text, kb = self._render_vip_servers()
                 await self._safe_edit(callback, text, kb)

@@ -829,13 +829,15 @@ class TelegramAssistantBot:
                 srv = servers.get(r.server_id)
                 srv_name = srv.name if srv else f"#{r.server_id}"
                 nick = r.roblox_username or r.buyer_name
+                members = self.assistant.store.list_vip_rental_members(r.id)
+                k_tag = f" (+{len(members)})" if members else ""
                 rem = format_remaining_human(r.expires_at) if r.status == "active" else r.status
                 bon = " 🎁" if r.review_bonus_granted else ""
                 em = status_emoji.get(r.status, "•")
-                lines.append(f"{em} <b>{html.escape(nick)}</b> · {html.escape(srv_name)} · <code>{rem}</code>{bon}")
+                lines.append(f"{em} <b>{html.escape(nick)}{k_tag}</b> · {html.escape(srv_name)} · <code>{rem}</code>{bon}")
                 rows.append([
                     InlineKeyboardButton(
-                        text=f"{em} {nick[:18]} ({rem})",
+                        text=f"{em} {nick[:14]}{k_tag} ({rem})",
                         callback_data=f"vip:rview:{r.id}",
                     )
                 ])
@@ -857,13 +859,20 @@ class TelegramAssistantBot:
         srv = self.assistant.store.get_vip_server(r.server_id)
         srv_name = srv.name if srv else f"#{r.server_id}"
         rem = format_remaining_human(r.expires_at)
+        members = self.assistant.store.list_vip_rental_members(r.id)
+        friends_line = (
+            f"\n👥 <b>Кенты ({len(members)}/3):</b> "
+            + ", ".join(html.escape(m.roblox_username) for m in members)
+            if members
+            else ""
+        )
         err_line = f"\n⚠️ <b>Ошибка:</b> {html.escape(r.last_error)}" if r.last_error else ""
         text = (
             f"👤 <b>Аренда #{r.id}</b> · Заказ <code>#{html.escape(r.order_id)}</code>\n\n"
             "<blockquote>"
             f"🖥 <b>Сервер:</b> {html.escape(srv_name)} ({r.access_mode})\n"
             f"🛒 <b>Покупатель FunPay:</b> {html.escape(r.buyer_name)}\n"
-            f"🎮 <b>Roblox:</b> {html.escape(r.roblox_username or 'ждём ник')}\n"
+            f"🎮 <b>Roblox:</b> {html.escape(r.roblox_username or 'ждём ник')}{friends_line}\n"
             f"⏱ <b>Срок / Осталось:</b> {format_duration_human(r.duration_hours)} / <b>{rem}</b>\n"
             f"📊 <b>Статус:</b> <code>{r.status}</code> · Бонус за отзыв: {'✅' if r.review_bonus_granted else '—'}"
             f"{err_line}"

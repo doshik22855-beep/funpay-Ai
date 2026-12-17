@@ -636,6 +636,13 @@ class FunPayBotRunner:
                     review_text=review_text,
                     ai_reply=ai_reply_sent,
                 )
+                if rating is not None and rating <= 3 and self.bridge.notify_enabled:
+                    await self.bridge.notify_vip_event(
+                        f"🚨 <b>Низкий отзыв ({rating}★) на заказ #{order_id}!</b>\n"
+                        f"Покупатель: {buyer_name}\n"
+                        f"Текст: {review_text or '(без текста)'}\n"
+                        f"<i>Проверьте чат — возможно, можно решить вопрос и покупатель поправит оценку!</i>"
+                    )
 
             vip_bonus = await self.vip.process_review_bonus(order_id=order_id, rating=rating)
             if vip_bonus is not None:
@@ -1104,6 +1111,28 @@ class FunPayBotRunner:
                                 )
                 except Exception as exc:
                     logger.debug("VIP rental monitor tick failed: %s", exc)
+
+                # Quietly check Roblox cookie health every 30 min (alert max once per 2h)
+                cookie = self.vip.get_cookie()
+                if cookie and self.bridge and self.bridge.notify_enabled:
+                    raw_chk = self.assistant.store.get_setting("roblox_cookie_last_check_ts", "0")
+                    last_chk = float(raw_chk) if raw_chk.replace(".", "", 1).isdigit() else 0.0
+                    if time.time() - last_chk >= 1800:
+                        self.assistant.store.set_setting("roblox_cookie_last_check_ts", str(int(time.time())))
+                        try:
+                            me = await self.vip.client.get_authenticated_user(cookie)
+                            if me is None:
+                                raw_al = self.assistant.store.get_setting("roblox_cookie_alert_ts", "0")
+                                last_al = float(raw_al) if raw_al.replace(".", "", 1).isdigit() else 0.0
+                                if time.time() - last_al >= 7200:
+                                    self.assistant.store.set_setting("roblox_cookie_alert_ts", str(int(time.time())))
+                                    await self.bridge.notify_vip_event(
+                                        "🚨 <b>Cookie Roblox отвязался или аккаунт на проверке!</b>\n"
+                                        "Автовыдача VIP сейчас не сможет добавлять игроков в друзья.\n"
+                                        "Обновите <code>Cookie Roblox</code> в меню <code>/vip</code>!"
+                                    )
+                        except Exception:
+                            pass
 
         monitor_task = asyncio.create_task(_smart_monitor_loop())
 

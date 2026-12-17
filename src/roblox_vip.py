@@ -18,6 +18,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MSK = dt.timezone(dt.timedelta(hours=3))
+MAX_PLAYERS_PER_RENTAL = 4  # Renter + up to 3 friends
+
+_FRIEND_ADD_RE = re.compile(
+    r"(?:@|\b(?:друг\w*|кент\w*|брат\w*|добав\w*|закин\w*|ник\w*|пригл\w*|тимейт\w*|сквад\w*|username|nick)\b)",
+    re.IGNORECASE,
+)
 
 _STOP_WORDS = {
     "roblox",
@@ -136,6 +142,22 @@ def _format_busy_until_phrase(rental: VipRentalRecord, now: float | None = None)
     if rental.status == "active" and rental.expires_at is not None:
         return f"до {format_expiry_msk(rental.expires_at)} (осталось {format_remaining_human(rental.expires_at, now=now)})"
     return f"прямо сейчас (оформляется аренда на {format_duration_human(rental.duration_hours)})"
+
+
+def _looks_like_friend_add_message(text: str) -> bool:
+    """Detect when an active renter is trying to invite friend(s) by Roblox nick."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    cands = extract_roblox_username_candidates(clean)
+    if not cands:
+        return False
+    if _FRIEND_ADD_RE.search(clean):
+        return True
+    # Bare 1-4 Roblox usernames with no Cyrillic prose
+    if not re.search(r"[а-яё]", clean, re.IGNORECASE) and len(clean.split()) <= 5:
+        return True
+    return False
 
 
 def format_vip_occupancy_summary(store: MemoryStore, *, now: float | None = None) -> str:
@@ -306,6 +328,46 @@ class RobloxClient:
                     username=uname,
                     display_name=str(item.get("displayName") or uname),
                 )
+        return out
+
+    async def resolve_many_from_message(self, text: str, *, limit: int = MAX_PLAYERS_PER_RENTAL) -> list[RobloxUser]:
+        """Resolve up to `limit` unique valid Roblox accounts mentioned in a message."""
+        candidates = extract_roblox_username_candidates(text)
+        if not candidates:
+            return []
+
+        deduped: list[str] = []
+        seen_names: set[str] = set()
+        for cand in candidates:
+            low = cand.lower()
+            if low not in seen_names:
+                seen_names.add(low)
+                deduped.append(cand)
+
+        out: list[RobloxUser] = []
+        seen_ids: set[int] = set()
+        use_batch = (
+            type(self).resolve_usernames is not RobloxClient.resolve_usernames
+            or type(self).resolve_from_message is RobloxClient.resolve_from_message
+        )
+        if use_batch:
+            resolved = await self.resolve_usernames(deduped)
+            for cand in deduped:
+                hit = resolved.get(cand.lower())
+                if hit is not None and hit.user_id not in seen_ids:
+                    seen_ids.add(hit.user_id)
+                    out.append(hit)
+                    if len(out) >= limit:
+                        break
+            return out
+
+        for cand in deduped:
+            hit = await self.resolve_from_message(cand)
+            if hit is not None and hit.user_id not in seen_ids:
+                seen_ids.add(hit.user_id)
+                out.append(hit)
+                if len(out) >= limit:
+                    break
         return out
 
     async def resolve_from_message(self, text: str) -> RobloxUser | None:
@@ -688,13 +750,12 @@ class RobloxVipService:
             return server.access_mode
         return "link"
 
-    async def grant_rental_access(
+    async def _grant_access_for_user_id(
         self,
-        rental: VipRentalRecord,
+        mode: str,
         server: VipServerRecord,
+        roblox_user_id: int,
     ) -> RobloxActionResult:
-        """Execute Roblox-side grant for friend/whitelist or link validation."""
-        mode = rental.access_mode
         if mode == "link":
             if server.invite_link:
                 return RobloxActionResult(ok=True, action="link_delivery", detail="Ссылка готова")
@@ -704,26 +765,50 @@ class RobloxVipService:
                 detail="Ссылка VIP-сервера не задана в настройках!",
                 needs_manual=True,
             )
-
-        if rental.roblox_user_id is None:
-            return RobloxActionResult(ok=False, action=mode, detail="Не указан roblox_user_id", needs_manual=True)
-
         cookie = self.get_cookie()
         if mode == "whitelist" and server.vip_server_id:
             return await self.client.update_whitelist(
                 cookie,
                 server.vip_server_id,
-                rental.roblox_user_id,
+                roblox_user_id,
                 allow=True,
             )
-        return await self.client.grant_friend(cookie, rental.roblox_user_id)
+        return await self.client.grant_friend(cookie, roblox_user_id)
+
+    async def _revoke_access_for_user_id(
+        self,
+        mode: str,
+        server: VipServerRecord,
+        roblox_user_id: int,
+    ) -> RobloxActionResult:
+        cookie = self.get_cookie()
+        if mode == "whitelist" and server.vip_server_id:
+            return await self.client.update_whitelist(
+                cookie,
+                server.vip_server_id,
+                roblox_user_id,
+                allow=False,
+            )
+        return await self.client.revoke_friend(cookie, roblox_user_id)
+
+    async def grant_rental_access(
+        self,
+        rental: VipRentalRecord,
+        server: VipServerRecord,
+    ) -> RobloxActionResult:
+        """Execute Roblox-side grant for friend/whitelist or link validation."""
+        if rental.access_mode == "link":
+            return await self._grant_access_for_user_id("link", server, 0)
+        if rental.roblox_user_id is None:
+            return RobloxActionResult(ok=False, action=rental.access_mode, detail="Не указан roblox_user_id", needs_manual=True)
+        return await self._grant_access_for_user_id(rental.access_mode, server, rental.roblox_user_id)
 
     async def revoke_rental_access(
         self,
         rental: VipRentalRecord,
         server: VipServerRecord,
     ) -> RobloxActionResult:
-        """Revoke buyer access when timer expires."""
+        """Revoke main buyer AND all invited friends when timer expires."""
         mode = rental.access_mode
         cookie = self.get_cookie()
         if mode == "link":
@@ -748,17 +833,43 @@ class RobloxVipService:
                 return res
             return RobloxActionResult(ok=True, action="link_expired", detail="Срок аренды по ссылке истёк")
 
-        if rental.roblox_user_id is None:
+        members = self.store.list_vip_rental_members(
+            rental.id,
+            statuses=("active", "pending_manual", "revoke_failed"),
+        )
+        if rental.roblox_user_id is None and not members:
             return RobloxActionResult(ok=True, action="no_user", detail="UserID отсутствует")
 
-        if mode == "whitelist" and server.vip_server_id:
-            return await self.client.update_whitelist(
-                cookie,
-                server.vip_server_id,
-                rental.roblox_user_id,
-                allow=False,
+        main_res = (
+            await self._revoke_access_for_user_id(mode, server, rental.roblox_user_id)
+            if rental.roblox_user_id is not None
+            else RobloxActionResult(ok=True, action="no_user", detail="")
+        )
+        failed_details: list[str] = [] if main_res.ok else [main_res.detail]
+        revoked_friends = 0
+        for member in members:
+            m_res = await self._revoke_access_for_user_id(mode, server, member.roblox_user_id)
+            if m_res.ok:
+                self.store.update_vip_rental_member_status(member.id, "expired")
+                revoked_friends += 1
+            else:
+                self.store.update_vip_rental_member_status(member.id, "revoke_failed")
+                failed_details.append(f"{member.roblox_username}: {m_res.detail}")
+
+        if failed_details:
+            return RobloxActionResult(
+                ok=False,
+                action=main_res.action,
+                detail="; ".join(failed_details)[:220],
+                needs_manual=True,
+                captcha_required=main_res.captcha_required,
             )
-        return await self.client.revoke_friend(cookie, rental.roblox_user_id)
+        extra_note = f" + друзей: {revoked_friends}" if revoked_friends else ""
+        return RobloxActionResult(
+            ok=True,
+            action=main_res.action,
+            detail=f"{main_res.detail}{extra_note}",
+        )
 
     def _bonus_promo_line(self) -> str:
         bonus_h = self.get_review_bonus_hours()
@@ -775,9 +886,10 @@ class RobloxVipService:
         server: VipServerRecord,
         user: RobloxUser,
         *,
+        extra_users: tuple[RobloxUser, ...] | list[RobloxUser] = (),
         prefix_line: str = "",
     ) -> dict[str, Any]:
-        """Bind a resolved Roblox user to a rental, grant access, and return response payload."""
+        """Bind a resolved Roblox user (plus optional friends) to a rental and grant access."""
         now = dt.datetime.now(dt.timezone.utc).timestamp()
         updated = self.store.update_vip_rental(
             rental.id,
@@ -797,6 +909,23 @@ class RobloxVipService:
                 expires_at=expires,
                 last_error="",
             )
+            added_friends: list[str] = []
+            manual_friends: list[str] = []
+            for friend in list(extra_users)[: MAX_PLAYERS_PER_RENTAL - 1]:
+                if friend.user_id == user.user_id:
+                    continue
+                f_res = await self._grant_access_for_user_id(updated.access_mode, server, friend.user_id)
+                self.store.add_vip_rental_member(
+                    updated.id,
+                    friend.username,
+                    friend.user_id,
+                    status="active" if f_res.ok else "pending_manual",
+                )
+                if f_res.ok:
+                    added_friends.append(friend.username)
+                else:
+                    manual_friends.append(friend.username)
+
             if updated.access_mode == "friend":
                 link_line = "\n📍 Как зайти: откройте игру → вкладка Servers → Private Servers → нажмите Join у сервера бота!"
             else:
@@ -811,17 +940,35 @@ class RobloxVipService:
                 extra = "✅ Ваш аккаунт добавлен в Whitelist VIP-сервера — можно заходить!"
 
             head = f"{prefix_line}\n" if prefix_line else ""
+            all_nicks = [user.username, *added_friends]
+            title_nick_line = (
+                f"🎮 Игроки ({len(all_nicks)}/{MAX_PLAYERS_PER_RENTAL}): {', '.join(all_nicks)} — доступ открыт!"
+                if added_friends
+                else f"🎮 Ник {user.username} найден!"
+            )
+            manual_line = (
+                f"\n⏳ Друзей ({', '.join(manual_friends)}) продавец подтвердит вручную за пару минут."
+                if manual_friends
+                else ""
+            )
+            friends_hint = (
+                f"\n👥 Можно ещё позвать до {MAX_PLAYERS_PER_RENTAL - 1} друзей бесплатно — просто напишите в чат «добавь друга @ник»."
+                if not added_friends and updated.access_mode in {"friend", "whitelist"}
+                else ""
+            )
             buyer_msg = (
                 f"{head}"
-                f"🎮 Ник {user.username} найден!\n"
-                f"{extra}{link_line}\n"
+                f"{title_nick_line}\n"
+                f"{extra}{manual_line}{link_line}\n"
                 f"⏱ Аренда запущена на {dur_str} (до {format_expiry_msk(expires)})."
+                f"{friends_hint}"
                 f"{self._bonus_promo_line()}"
             )
+            friends_adm = f"\nКенты: {', '.join(added_friends)}" if added_friends else ""
             admin_msg = (
                 f"✅ <b>Доступ к VIP выдан автоматически!</b>\n"
                 f"Сервер: <b>{server.name}</b> ({dur_str})\n"
-                f"Roblox: <b>{user.username}</b> (<code>{user.user_id}</code>)\n"
+                f"Roblox: <b>{user.username}</b> (<code>{user.user_id}</code>){friends_adm}\n"
                 f"Статус Roblox: {res.detail}"
             )
             return {
@@ -830,7 +977,7 @@ class RobloxVipService:
                 "server": server,
                 "buyer_message": buyer_msg,
                 "admin_notice": admin_msg,
-                "needs_manual": False,
+                "needs_manual": bool(manual_friends),
             }
 
         pending_rec = self.store.update_vip_rental(
@@ -1064,53 +1211,150 @@ class RobloxVipService:
             "needs_manual": False,
         }
 
+    async def _add_friends_to_active_rental(
+        self,
+        rental: VipRentalRecord,
+        server: VipServerRecord,
+        text: str,
+    ) -> dict[str, Any] | None:
+        if rental.access_mode not in {"friend", "whitelist"}:
+            return None
+        existing = self.store.list_vip_rental_members(rental.id)
+        used_ids = {m.roblox_user_id for m in existing}
+        if rental.roblox_user_id is not None:
+            used_ids.add(rental.roblox_user_id)
+        slots_left = MAX_PLAYERS_PER_RENTAL - (1 + len(existing))
+        if slots_left <= 0:
+            return {
+                "handled": True,
+                "rental": rental,
+                "server": server,
+                "buyer_message": (
+                    f"⛔ Лимит участников на одну VIP-аренду — {MAX_PLAYERS_PER_RENTAL} игрока "
+                    f"(вы + {MAX_PLAYERS_PER_RENTAL - 1} друга), все слоты уже заняты!"
+                ),
+                "admin_notice": "",
+                "needs_manual": False,
+            }
+
+        users = await self.client.resolve_many_from_message(text, limit=MAX_PLAYERS_PER_RENTAL)
+        new_users = [u for u in users if u.user_id not in used_ids][:slots_left]
+        if not new_users:
+            if not users:
+                return {
+                    "handled": True,
+                    "rental": rental,
+                    "server": server,
+                    "buyer_message": (
+                        "Не нашёл такой аккаунт в Roblox 🤔\n"
+                        "Пришлите точный @username друга (логин из профиля, не Display Name), и я сразу его добавлю!"
+                    ),
+                    "admin_notice": "",
+                    "needs_manual": False,
+                }
+            return {
+                "handled": True,
+                "rental": rental,
+                "server": server,
+                "buyer_message": "Этот игрок уже добавлен на вашу VIP-аренду 👍",
+                "admin_notice": "",
+                "needs_manual": False,
+            }
+
+        added_ok: list[str] = []
+        manual_needed: list[str] = []
+        for u in new_users:
+            res = await self._grant_access_for_user_id(rental.access_mode, server, u.user_id)
+            self.store.add_vip_rental_member(
+                rental.id,
+                u.username,
+                u.user_id,
+                status="active" if res.ok else "pending_manual",
+            )
+            if res.ok:
+                added_ok.append(u.username)
+            else:
+                manual_needed.append(u.username)
+
+        total_now = 1 + len(existing) + len(new_users)
+        exp_str = format_expiry_msk(rental.expires_at)
+        parts: list[str] = []
+        if added_ok:
+            parts.append(
+                f"👥 Добавили на VIP «{server.name}»: {', '.join(added_ok)}!\n"
+                f"📩 Нужно принять заявку в друзья от бота и заходить через Servers → Private Servers → Join.\n"
+                f"⏱ Доступ работает по вашему текущему таймеру (до {exp_str})."
+            )
+        if manual_needed:
+            parts.append(
+                f"⏳ Друзей ({', '.join(manual_needed)}) продавец подтвердит вручную в течение пары минут."
+            )
+        parts.append(f"Слотов занято: {total_now}/{MAX_PLAYERS_PER_RENTAL}.")
+
+        return {
+            "handled": True,
+            "rental": rental,
+            "server": server,
+            "buyer_message": "\n".join(parts),
+            "admin_notice": (
+                f"👥 <b>Добавлены друзья к VIP #{rental.order_id}</b>\n"
+                f"Сервер: <b>{server.name}</b> · Друзья: <b>{', '.join(u.username for u in new_users)}</b> "
+                f"({total_now}/{MAX_PLAYERS_PER_RENTAL})"
+            ),
+            "needs_manual": bool(manual_needed),
+        }
+
     async def process_buyer_nick_message(
         self,
         *,
         chat_id: str,
         text: str,
     ) -> dict[str, Any] | None:
-        """If buyer has a `waiting_nick` rental in this chat, resolve nick and grant access.
-
-        Returns `None` if no rental is waiting for a nickname in `chat_id`.
-        """
+        """Resolve buyer (or invited friends) Roblox nick for `waiting_nick`, `queued`, or `active` rentals."""
         rental = self.store.get_waiting_nick_rental(chat_id)
         if rental is None:
             queued = self.store.get_queued_rental_without_nick(chat_id)
-            if queued is None:
-                return None
-            q_server = self.store.get_vip_server(queued.server_id)
-            if q_server is None:
-                return None
-            q_user = await self.client.resolve_from_message(text)
-            if q_user is None:
-                return None
-            updated_q = self.store.update_vip_rental(
-                queued.id,
-                roblox_username=q_user.username,
-                roblox_user_id=q_user.user_id,
-            )
-            busy = self.store.get_server_busy_rental(q_server.id, exclude_chat_id=chat_id)
-            busy_phrase = _format_busy_until_phrase(busy) if busy is not None else "совсем скоро"
-            return {
-                "handled": True,
-                "rental": updated_q,
-                "server": q_server,
-                "buyer_message": (
-                    f"✅ Ник {q_user.username} сохранён в очередь!\n"
-                    f"⏳ Сервер «{q_server.name}» пока занят {busy_phrase} — как только освободится, "
-                    f"бот сам откроет доступ на {format_duration_human(queued.duration_hours)} и запустит таймер."
-                ),
-                "admin_notice": f"📝 Игрок {q_user.username} указал ник для очереди на «{q_server.name}».",
-                "needs_manual": False,
-            }
+            if queued is not None:
+                q_server = self.store.get_vip_server(queued.server_id)
+                if q_server is None:
+                    return None
+                q_user = await self.client.resolve_from_message(text)
+                if q_user is None:
+                    return None
+                updated_q = self.store.update_vip_rental(
+                    queued.id,
+                    roblox_username=q_user.username,
+                    roblox_user_id=q_user.user_id,
+                )
+                busy = self.store.get_server_busy_rental(q_server.id, exclude_chat_id=chat_id)
+                busy_phrase = _format_busy_until_phrase(busy) if busy is not None else "совсем скоро"
+                return {
+                    "handled": True,
+                    "rental": updated_q,
+                    "server": q_server,
+                    "buyer_message": (
+                        f"✅ Ник {q_user.username} сохранён в очередь!\n"
+                        f"⏳ Сервер «{q_server.name}» пока занят {busy_phrase} — как только освободится, "
+                        f"бот сам откроет доступ на {format_duration_human(queued.duration_hours)} и запустит таймер."
+                    ),
+                    "admin_notice": f"📝 Игрок {q_user.username} указал ник для очереди на «{q_server.name}».",
+                    "needs_manual": False,
+                }
+
+            active = self.store.get_active_rental_by_chat(chat_id)
+            if active is not None and _looks_like_friend_add_message(text):
+                a_server = self.store.get_vip_server(active.server_id)
+                if a_server is not None:
+                    return await self._add_friends_to_active_rental(active, a_server, text)
+            return None
+
         server = self.store.get_vip_server(rental.server_id)
         if server is None:
             return None
 
         candidates = extract_roblox_username_candidates(text)
-        user = await self.client.resolve_from_message(text)
-        if user is None:
+        users = await self.client.resolve_many_from_message(text, limit=MAX_PLAYERS_PER_RENTAL)
+        if not users:
             if not candidates:
                 msg = (
                     "Жду ваш точный @username в Roblox (подходит аккаунт любого возраста!).\n"
@@ -1130,7 +1374,7 @@ class RobloxVipService:
                 "needs_manual": False,
             }
 
-        return await self._fulfill_rental_for_user(rental, server, user)
+        return await self._fulfill_rental_for_user(rental, server, users[0], extra_users=users[1:])
 
     async def activate_next_queued_rental(self, server: VipServerRecord) -> dict[str, Any] | None:
         """Promote the earliest `queued` rental on `server.id` once the server becomes free."""
@@ -1287,6 +1531,10 @@ class RobloxVipService:
             res = await self.grant_rental_access(updated, server)
             regrant_ok = res.ok
             regrant_detail = res.detail
+            for member in self.store.list_vip_rental_members(updated.id):
+                await self.client.unblock_user(self.get_cookie(), member.roblox_user_id)
+                m_res = await self._grant_access_for_user_id(updated.access_mode, server, member.roblox_user_id)
+                self.store.update_vip_rental_member_status(member.id, "active" if m_res.ok else "pending_manual")
 
         dur_b = format_duration_human(bonus_hours)
         exp_str = format_expiry_msk(updated.expires_at)

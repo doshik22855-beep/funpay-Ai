@@ -31,6 +31,18 @@ class MemoryRecord:
 
 
 @dataclass(frozen=True)
+class VipRentalMember:
+    """Additional Roblox friend invited onto an active VIP rental."""
+
+    id: int
+    rental_id: int
+    roblox_username: str
+    roblox_user_id: int
+    status: str  # active | pending_manual | expired | revoke_failed
+    created_at: float
+
+
+@dataclass(frozen=True)
 class ChatMessageRecord:
     """Single persisted chat turn."""
 
@@ -87,6 +99,18 @@ class VipServerRecord:
 
 
 @dataclass(frozen=True)
+class VipRentalMember:
+    """Additional Roblox friend invited onto an active VIP rental."""
+
+    id: int
+    rental_id: int
+    roblox_username: str
+    roblox_user_id: int
+    status: str  # active | pending_manual | expired | revoke_failed
+    created_at: float
+
+
+@dataclass(frozen=True)
 class VipOfferRule:
     """Maps a FunPay offer_id to a VIP server and rental duration."""
 
@@ -120,6 +144,18 @@ class VipRentalRecord:
     last_error: str
     created_at: float
     updated_at: float
+
+
+@dataclass(frozen=True)
+class VipRentalMember:
+    """Additional Roblox friend invited onto an active VIP rental."""
+
+    id: int
+    rental_id: int
+    roblox_username: str
+    roblox_user_id: int
+    status: str  # active | pending_manual | expired | revoke_failed
+    created_at: float
 
 
 class MemoryStore:
@@ -379,6 +415,21 @@ class MemoryStore:
             """
             CREATE INDEX IF NOT EXISTS idx_vip_rentals_chat
             ON vip_rentals (buyer_chat_id, status);
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS vip_rental_members (
+                id {pk_col},
+                rental_id BIGINT NOT NULL,
+                roblox_username TEXT NOT NULL,
+                roblox_user_id BIGINT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at DOUBLE PRECISION NOT NULL,
+                UNIQUE(rental_id, roblox_user_id)
+            );
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_vip_rental_members_rental
+            ON vip_rental_members (rental_id);
             """,
         ])
 
@@ -1075,6 +1126,81 @@ class MemoryStore:
             (str(chat_id),),
         )
         return self._row_to_vip_rental(row) if row else None
+
+    def get_active_rental_by_chat(self, chat_id: str) -> VipRentalRecord | None:
+        row = self._fetchone(
+            """
+            SELECT * FROM vip_rentals
+            WHERE buyer_chat_id = ? AND status = 'active'
+            ORDER BY id DESC LIMIT 1;
+            """,
+            (str(chat_id),),
+        )
+        return self._row_to_vip_rental(row) if row else None
+
+    def add_vip_rental_member(
+        self,
+        rental_id: int,
+        roblox_username: str,
+        roblox_user_id: int,
+        *,
+        status: str = "active",
+    ) -> VipRentalMember | None:
+        now = time.time()
+        try:
+            new_id = self._insert_returning_id(
+                """
+                INSERT INTO vip_rental_members (rental_id, roblox_username, roblox_user_id, status, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (int(rental_id), str(roblox_username or ""), int(roblox_user_id), str(status), now),
+            )
+            row = self._fetchone("SELECT * FROM vip_rental_members WHERE id = ?;", (new_id,))
+        except Exception as exc:
+            if "unique" in str(exc).lower() or isinstance(exc, sqlite3.IntegrityError):
+                row = self._fetchone(
+                    "SELECT * FROM vip_rental_members WHERE rental_id = ? AND roblox_user_id = ?;",
+                    (int(rental_id), int(roblox_user_id)),
+                )
+            else:
+                raise
+        return self._row_to_vip_rental_member(row) if row else None
+
+    def list_vip_rental_members(
+        self,
+        rental_id: int,
+        *,
+        statuses: tuple[str, ...] | None = None,
+    ) -> list[VipRentalMember]:
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            rows = self._fetchall(
+                f"SELECT * FROM vip_rental_members WHERE rental_id = ? AND status IN ({placeholders}) ORDER BY id ASC;",
+                (int(rental_id), *statuses),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM vip_rental_members WHERE rental_id = ? ORDER BY id ASC;",
+                (int(rental_id),),
+            )
+        return [self._row_to_vip_rental_member(r) for r in rows]
+
+    def update_vip_rental_member_status(self, member_id: int, status: str) -> None:
+        self._execute(
+            "UPDATE vip_rental_members SET status = ? WHERE id = ?;",
+            (str(status), int(member_id)),
+        )
+
+    @staticmethod
+    def _row_to_vip_rental_member(row: dict[str, Any]) -> VipRentalMember:
+        return VipRentalMember(
+            id=int(row["id"]),
+            rental_id=int(row["rental_id"]),
+            roblox_username=row["roblox_username"],
+            roblox_user_id=int(row["roblox_user_id"]),
+            status=row["status"],
+            created_at=float(row["created_at"]),
+        )
 
     def get_queued_rental_without_nick(self, chat_id: str) -> VipRentalRecord | None:
         row = self._fetchone(

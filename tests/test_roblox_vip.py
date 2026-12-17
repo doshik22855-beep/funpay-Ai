@@ -879,3 +879,95 @@ def test_vip_server_busy_warning_queue_and_ai_occupancy(tmp_path: Path) -> None:
     asyncio.run(_run())
     store.close()
 
+
+def test_vip_squad_friends_cap_kick_and_ai_passthrough(tmp_path: Path) -> None:
+    """Buyers can invite up to 3 friends (4 total) via multi-nick or chat follow-up; all get kicked/regranted together."""
+    store = MemoryStore(tmp_path / "vip_squad.db")
+    srv = store.create_or_update_vip_server(name="Fisch", access_mode="friend")
+    store.set_vip_offer_rule(85476438, server_id=srv.id, duration_hours=12.0, offer_title="VIP Fisch", access_mode="friend")
+
+    class _SquadRobloxClient(RobloxClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.granted: list[int] = []
+            self.revoked: list[int] = []
+            self.unblocked: list[int] = []
+            self._users = {
+                "doshik_228": RobloxUser(user_id=9001, username="Doshik_228", display_name="Doshik"),
+                "kent_1": RobloxUser(user_id=9002, username="Kent_1", display_name="Kent1"),
+                "kent_2": RobloxUser(user_id=9003, username="Kent_2", display_name="Kent2"),
+                "kent_3": RobloxUser(user_id=9004, username="Kent_3", display_name="Kent3"),
+                "kent_4": RobloxUser(user_id=9005, username="Kent_4", display_name="Kent4"),
+            }
+
+        async def resolve_usernames(self, usernames: list[str]) -> dict[str, RobloxUser]:
+            return {u.lower(): self._users[u.lower()] for u in usernames if u.lower() in self._users}
+
+        async def get_authenticated_user(self, cookie: str) -> RobloxUser | None:
+            return RobloxUser(user_id=555, username="TwinVipHost", display_name="TwinVipHost")
+
+        async def grant_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
+            self.granted.append(target_user_id)
+            return RobloxActionResult(ok=True, action="friend_accepted", detail="ok")
+
+        async def revoke_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
+            self.revoked.append(target_user_id)
+            return RobloxActionResult(ok=True, action="evicted_and_unfriended", detail="evicted")
+
+        async def unblock_user(self, cookie: str, target_user_id: int) -> bool:
+            self.unblocked.append(target_user_id)
+            return True
+
+    ro = _SquadRobloxClient()
+    svc = RobloxVipService(_make_settings(tmp_path), store, client=ro)
+    svc.set_cookie("good_cookie")
+
+    async def _run() -> None:
+        sale = await svc.handle_new_sale(
+            order_id="ORD_SQ1",
+            offer_id=85476438,
+            buyer_name="SquadLeader",
+            buyer_chat_id="7771",
+        )
+        assert sale is not None and sale["rental"].status == "waiting_nick"
+
+        # Buyer gives main nick + 1st friend together
+        res1 = await svc.process_buyer_nick_message(chat_id="7771", text="вот наши ники: @Doshik_228 и @Kent_1")
+        assert res1 is not None and res1["rental"].status == "active"
+        assert "Doshik_228, Kent_1" in res1["buyer_message"]
+        assert ro.granted == [9001, 9002]
+        assert len(store.list_vip_rental_members(res1["rental"].id)) == 1
+
+        # Regular question during active rental MUST pass through to AI (return None here)
+        chat_q = await svc.process_buyer_nick_message(chat_id="7771", text="а во сколько закончится?")
+        assert chat_q is None
+
+        # Follow-up adds 2 more friends -> hits 4/4 squad cap
+        res2 = await svc.process_buyer_nick_message(chat_id="7771", text="добавь еще кентов @Kent_2 @Kent_3")
+        assert res2 is not None
+        assert "Kent_2, Kent_3" in res2["buyer_message"]
+        assert "4/4" in res2["buyer_message"]
+        assert sorted(ro.granted) == [9001, 9002, 9003, 9004]
+        assert len(store.list_vip_rental_members(res1["rental"].id)) == 3
+
+        # 5th player hits limit cleanly
+        res_cap = await svc.process_buyer_nick_message(chat_id="7771", text="добавь еще @Kent_4")
+        assert res_cap is not None and "Лимит" in res_cap["buyer_message"]
+        assert 9005 not in ro.granted
+
+        # Expiry revokes ALL 4 players (main + 3 friends)
+        rev_res = await svc.revoke_rental_access(store.get_vip_rental_by_id(res1["rental"].id), srv)  # type: ignore[arg-type]
+        assert rev_res.ok is True
+        assert sorted(ro.revoked) == [9001, 9002, 9003, 9004]
+        store.update_vip_rental(res1["rental"].id, status="expired", expires_at=time.time() - 10)
+
+        # 5★ review bonus re-grants main + all 3 friends!
+        granted_before = len(ro.granted)
+        bonus = await svc.process_review_bonus(order_id="ORD_SQ1", rating=5)
+        assert bonus is not None
+        assert sorted(ro.granted[granted_before:]) == [9001, 9002, 9003, 9004]
+        assert sorted(ro.unblocked) == [9001, 9002, 9003, 9004]
+
+    asyncio.run(_run())
+    store.close()
+

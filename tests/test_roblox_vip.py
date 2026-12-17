@@ -314,6 +314,25 @@ def test_auto_bind_offers_from_index(tmp_path: Path) -> None:
     store.close()
 
 
+def test_sync_servers_from_lots_index(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "vip6.db")
+    svc = RobloxVipService(_make_settings(tmp_path), store, client=_StubRobloxClient())
+    svc.set_cookie("good_cookie")
+
+    lots = [
+        {"offer_id": 201, "title": "🎮 VIP Steal a Brainrot | ⏱ 1 ЧАС | ⚡ АВТО +1Ч ЗА ОТЗЫВ", "sub_name": "Roblox / Steal a Brainrot"},
+        {"offer_id": 202, "title": "🎮 VIP Steal a Brainrot | ⏱ 3 ЧАСА | ⚡ АВТО +1Ч ЗА ОТЗЫВ", "sub_name": "Roblox / Steal a Brainrot"},
+        {"offer_id": 203, "title": "🎮 VIP Escape Tsunami for Brainrots | ⏱ 24 ЧАСА (1 ДЕНЬ) | ⚡ АВТО +1Ч ЗА ОТЗЫВ", "sub_name": "Roblox / Escape Tsunami for Brainrots"},
+        {"offer_id": 204, "title": "🧩 Шпаргалка Roblox Studio", "sub_name": "Roblox / Прочее"},
+    ]
+    created, bound = svc.sync_servers_from_lots_index(lots)
+    assert created == 2
+    assert bound == 3
+    r3 = store.get_vip_offer_rule(203)
+    assert r3 is not None and r3.duration_hours == 24.0 and r3.access_mode == "friend"
+    store.close()
+
+
 def test_full_runner_e2e_vip_friend_kick_and_review_bonus(tmp_path: Path) -> None:
     """Full pipeline: FunPay NewSale -> Buyer sends nick -> Roblox accept friend -> Expiry kick (block+unblock+unfriend) -> 5-star review +1h re-grant."""
     from types import SimpleNamespace

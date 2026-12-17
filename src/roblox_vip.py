@@ -294,40 +294,53 @@ class RobloxClient:
             display_name=str(data.get("displayName") or name),
         )
 
-    async def list_my_private_servers(self, cookie: str) -> list[RobloxServerInfo]:
-        """List private servers owned by the authenticated Roblox account (with pagination)."""
+    async def list_my_private_servers(self, cookie: str) -> tuple[list[RobloxServerInfo], str]:
+        """List private servers owned by the authenticated Roblox account across API variants."""
         servers: list[RobloxServerInfo] = []
-        cursor = ""
-        for _ in range(5):
-            url = "https://games.roblox.com/v1/private-servers/my-private-servers?itemsPerPage=100"
-            if cursor:
-                url += f"&cursor={cursor}"
-            status, data, _, _ = await self._authed_request("GET", url, cookie)
-            if status != 200 or not isinstance(data, dict):
-                break
-            for item in data.get("data", []) or []:
-                sid = item.get("vipServerId") or item.get("id")
-                if not isinstance(sid, int):
-                    continue
-                game = item.get("game") or {}
-                raw_game = str(game.get("name") or "").strip()
-                clean_game = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", raw_game).strip()
-                clean_game = re.sub(r"\s+", " ", clean_game)
-                raw_srv_name = str(item.get("name") or "").strip()
-                display_name = clean_game or raw_game or raw_srv_name or f"VIP #{sid}"
-                servers.append(
-                    RobloxServerInfo(
-                        vip_server_id=sid,
-                        name=display_name,
-                        game_name=raw_game,
-                        universe_id=int(game["universeId"]) if isinstance(game.get("universeId"), int) else None,
-                        invite_link=str(item.get("link") or ""),
+        last_diag = ""
+        endpoints = (
+            "https://games.roblox.com/v1/private-servers/my-private-servers?privateServersTab=MyPrivateServers&itemsPerPage=50",
+            "https://games.roblox.com/v1/private-servers/my-private-servers?itemsPerPage=25",
+            "https://games.roblox.com/v1/private-servers/my-private-servers",
+        )
+        for base_url in endpoints:
+            cursor = ""
+            temp_servers: list[RobloxServerInfo] = []
+            ok_endpoint = False
+            for _ in range(5):
+                sep = "&" if "?" in base_url else "?"
+                url = f"{base_url}{sep}cursor={cursor}" if cursor else base_url
+                status, data, text, _ = await self._authed_request("GET", url, cookie)
+                last_diag = f"HTTP {status}: {text[:120]}"
+                if status != 200 or not isinstance(data, dict):
+                    break
+                ok_endpoint = True
+                for item in data.get("data", []) or []:
+                    sid = item.get("vipServerId") or item.get("id")
+                    if not isinstance(sid, int):
+                        continue
+                    game = item.get("game") or {}
+                    raw_game = str(game.get("name") or "").strip()
+                    clean_game = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", raw_game).strip()
+                    clean_game = re.sub(r"\s+", " ", clean_game)
+                    raw_srv_name = str(item.get("name") or "").strip()
+                    display_name = clean_game or raw_game or raw_srv_name or f"VIP #{sid}"
+                    temp_servers.append(
+                        RobloxServerInfo(
+                            vip_server_id=sid,
+                            name=display_name,
+                            game_name=raw_game,
+                            universe_id=int(game["universeId"]) if isinstance(game.get("universeId"), int) else None,
+                            invite_link=str(item.get("link") or ""),
+                        )
                     )
-                )
-            cursor = str(data.get("nextPageCursor") or "").strip()
-            if not cursor:
+                cursor = str(data.get("nextPageCursor") or "").strip()
+                if not cursor:
+                    break
+            if ok_endpoint and temp_servers:
+                servers = temp_servers
                 break
-        return servers
+        return servers, last_diag
 
     async def get_friendship_status(
         self,
@@ -1160,4 +1173,30 @@ class RobloxVipService:
             )
             bound_count += 1
         return bound_count
+
+    def sync_servers_from_lots_index(self, lots_index: list[dict[str, Any]]) -> tuple[int, int]:
+        """Extract games from synced VIP FunPay lots, create missing friend-mode servers, and auto-bind all offers."""
+        existing = {s.name.strip().lower(): s for s in self.store.list_vip_servers()}
+        created = 0
+        for item in lots_index:
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            m = re.search(r"(?:vip|вип)\s+(?:сервер\s+)?([A-Za-z0-9][A-Za-z0-9 :\-']{1,45}?)(?:\s*\||\s*$)", title, re.IGNORECASE)
+            if not m:
+                continue
+            game_name = m.group(1).strip()
+            if not game_name or game_name.lower() in {"сервер", "server"}:
+                continue
+            key = game_name.lower()
+            if key not in existing:
+                srv = self.store.create_or_update_vip_server(
+                    name=game_name,
+                    access_mode="friend",
+                    notes="Создано из каталога FunPay (режим Друзья)",
+                )
+                existing[key] = srv
+                created += 1
+        bound = self.auto_bind_offers_from_index(lots_index)
+        return created, bound
 

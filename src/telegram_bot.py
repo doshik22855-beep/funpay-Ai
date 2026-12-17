@@ -629,8 +629,11 @@ class TelegramAssistantBot:
                     )
                 ])
         rows.append([
-            InlineKeyboardButton(text="➕ Добавить сервер", callback_data="vip:add_srv_prompt"),
+            InlineKeyboardButton(text="➕ Добавить вручную", callback_data="vip:add_srv_prompt"),
             InlineKeyboardButton(text="🔍 Импорт из Roblox", callback_data="vip:discover"),
+        ])
+        rows.append([
+            InlineKeyboardButton(text="⚡ Создать из VIP-лотов FunPay", callback_data="vip:sync_from_lots"),
         ])
         rows.append([
             InlineKeyboardButton(text="⬅️ К VIP-панели", callback_data="vip:home"),
@@ -705,6 +708,9 @@ class TelegramAssistantBot:
                 ])
         rows.append([
             InlineKeyboardButton(text="⚡ Авто-привязать все VIP лоты", callback_data="vip:autobind"),
+        ])
+        rows.append([
+            InlineKeyboardButton(text="➕ Создать серверы из лотов + связать", callback_data="vip:sync_from_lots"),
         ])
         rows.append([InlineKeyboardButton(text="➕ Привязать вручную", callback_data="vip:bind_list:0")])
         rows.append([InlineKeyboardButton(text="⬅️ К VIP-панели", callback_data="vip:home")])
@@ -1797,9 +1803,12 @@ class TelegramAssistantBot:
                 if not cookie:
                     await callback.answer("Сначала подключите .ROBLOSECURITY cookie!", show_alert=True)
                     return
-                found = await vip.client.list_my_private_servers(cookie)
+                found, diag = await vip.client.list_my_private_servers(cookie)
                 if not found:
-                    await callback.answer("Не найдено активных VIP-серверов на этом аккаунте.", show_alert=True)
+                    await callback.answer(
+                        f"Roblox не вернул серверы ({diag[:70]}). Жмите «⚡ Создать из VIP-лотов FunPay» в Серверах!",
+                        show_alert=True,
+                    )
                     return
                 imported = 0
                 for item in found:
@@ -1828,6 +1837,18 @@ class TelegramAssistantBot:
                 text, kb = self._render_vip_servers()
                 await self._safe_edit(callback, text, kb)
                 await callback.answer(f"Найдено: {len(found)}, добавлено новых: {imported}", show_alert=True)
+                return
+            if data == "vip:sync_from_lots":
+                lots_idx = load_lots_index(self.assistant.store)
+                created_cnt, bound_cnt = vip.sync_servers_from_lots_index(lots_idx)
+                text, kb = self._render_vip_rules()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer(
+                    f"⚡ Создано серверов: {created_cnt}, привязано лотов: {bound_cnt}!"
+                    if (created_cnt or bound_cnt)
+                    else "Сначала нажмите «🛒 Магазин FunPay → 📦 Лоты → 🔄 Переизучить»!",
+                    show_alert=True,
+                )
                 return
             if data == "vip:servers":
                 text, kb = self._render_vip_servers()

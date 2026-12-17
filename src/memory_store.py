@@ -1256,6 +1256,17 @@ class MemoryStore:
         )
         return self._row_to_vip_rental(row) if row else None
 
+    def list_queued_rentals_for_server(self, server_id: int) -> list[VipRentalRecord]:
+        rows = self._fetchall(
+            """
+            SELECT * FROM vip_rentals
+            WHERE server_id = ? AND status = 'queued'
+            ORDER BY id ASC;
+            """,
+            (int(server_id),),
+        )
+        return [self._row_to_vip_rental(r) for r in rows]
+
     def list_vip_rentals(
         self,
         *,

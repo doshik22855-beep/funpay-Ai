@@ -138,10 +138,54 @@ def format_remaining_human(expires_at: float | None, now: float | None = None) -
     return f"{max(1, mins)}м"
 
 
-def _format_busy_until_phrase(rental: VipRentalRecord, now: float | None = None) -> str:
-    if rental.status == "active" and rental.expires_at is not None:
-        return f"до {format_expiry_msk(rental.expires_at)} (осталось {format_remaining_human(rental.expires_at, now=now)})"
-    return f"прямо сейчас (оформляется аренда на {format_duration_human(rental.duration_hours)})"
+def _compute_queue_eta(
+    store: MemoryStore,
+    server_id: int,
+    busy: VipRentalRecord,
+    *,
+    before_rental_id: int | None = None,
+    now: float | None = None,
+) -> tuple[float, int]:
+    """Return `(estimated_free_ts, ahead_queued_count)` summing `busy` + queued orders ahead."""
+    cur = dt.datetime.now(dt.timezone.utc).timestamp() if now is None else now
+    if busy.status == "active" and busy.expires_at is not None:
+        free_ts = max(cur, float(busy.expires_at))
+    else:
+        free_ts = cur + float(busy.duration_hours) * 3600.0
+
+    ahead = 0
+    for q in store.list_queued_rentals_for_server(server_id):
+        if before_rental_id is not None and q.id >= before_rental_id:
+            break
+        if q.id == busy.id:
+            continue
+        free_ts += float(q.duration_hours) * 3600.0
+        ahead += 1
+    return free_ts, ahead
+
+
+def _format_busy_eta_phrase(
+    store: MemoryStore,
+    server_id: int,
+    busy: VipRentalRecord,
+    *,
+    before_rental_id: int | None = None,
+    now: float | None = None,
+) -> tuple[str, int]:
+    free_ts, ahead = _compute_queue_eta(
+        store,
+        server_id,
+        busy,
+        before_rental_id=before_rental_id,
+        now=now,
+    )
+    until_msk = format_expiry_msk(free_ts)
+    rem_str = format_remaining_human(free_ts, now=now)
+    if ahead > 0:
+        return f"до ~{until_msk} (осталось {rem_str} · в очереди перед вами: {ahead} чел.)", ahead
+    if busy.status == "active" and busy.expires_at is not None:
+        return f"до {until_msk} (осталось {rem_str})", 0
+    return f"до ~{until_msk} (оформляется аренда на {format_duration_human(busy.duration_hours)})", 0
 
 
 def _looks_like_friend_add_message(text: str) -> bool:
@@ -192,9 +236,18 @@ def format_vip_occupancy_summary(store: MemoryStore, *, now: float | None = None
     for srv_id, r in busy_by_srv.items():
         srv = servers.get(srv_id)
         name = srv.name if srv else f"#{srv_id}"
-        q_cnt = queued_by_srv.get(srv_id, 0)
-        q_note = f" | в очереди ещё {q_cnt} чел." if q_cnt else ""
-        lines.append(f"- {name}: ЗАНЯТ {_format_busy_until_phrase(r, now=cur)}{q_note}")
+        free_ts, q_cnt = _compute_queue_eta(store, srv_id, r, before_rental_id=None, now=cur)
+        until_msk = format_expiry_msk(free_ts)
+        rem_str = format_remaining_human(free_ts, now=cur)
+        if q_cnt > 0:
+            cur_note = (
+                f"сейчас играет до {format_expiry_msk(r.expires_at)}"
+                if r.status == "active" and r.expires_at is not None
+                else f"оформляется на {format_duration_human(r.duration_hours)}"
+            )
+            lines.append(f"- {name}: ЗАНЯТ до {until_msk} (осталось ~{rem_str} · {cur_note} + в очереди ещё {q_cnt} чел.)")
+        else:
+            lines.append(f"- {name}: ЗАНЯТ до {until_msk} (осталось {rem_str})")
     lines.append("Любая другая игра из VIP-каталога, которой нет в списке выше — сейчас СВОБОДНА.")
     return "\n".join(lines)
 
@@ -1072,10 +1125,17 @@ class RobloxVipService:
             if rental is None:
                 return None
 
-            busy_phrase = _format_busy_until_phrase(busy_rental, now=now)
+            busy_phrase, ahead = _format_busy_eta_phrase(
+                self.store,
+                server.id,
+                busy_rental,
+                before_rental_id=rental.id,
+                now=now,
+            )
+            pos_num = ahead + 1
             if resolved_initial is not None:
                 nick_line = (
-                    f"\n✅ Ваш ник {resolved_initial.username} уже сохранён — как только сервер освободится, "
+                    f"\n✅ Ваш ник {resolved_initial.username} уже сохранён — как только дойдёт ваша очередь, "
                     "бот сам добавит вас и запустит таймер!"
                 )
             elif mode in {"friend", "whitelist"}:
@@ -1083,17 +1143,17 @@ class RobloxVipService:
                     "\n✏️ Чтобы бот выдал доступ сразу после освобождения — напишите сюда ваш точный @username в Roblox!"
                 )
             else:
-                nick_line = "\n🔗 Как только сервер освободится, бот сразу пришлёт свежую VIP-ссылку и запустит таймер!"
+                nick_line = "\n🔗 Как только дойдёт ваша очередь, бот сразу пришлёт свежую VIP-ссылку и запустит таймер!"
 
             buyer_msg = (
-                f"⏳ Сервер «{server.name}» сейчас занят другим игроком {busy_phrase}.\n"
+                f"⏳ Сервер «{server.name}» сейчас занят {busy_phrase}.\n"
                 f"Таймер по вашему заказу ({dur_str}) НЕ тикает и начнётся только после реальной выдачи доступа — "
-                f"вы поставлены в очередь!{nick_line}\n"
+                f"вы №{pos_num} в очереди!{nick_line}\n"
                 f"Если ждать неудобно — напишите сюда «возврат», продавец без проблем вернёт оплату."
             )
             admin_msg = (
-                f"⏳ <b>VIP-сервер «{server.name}» занят — заказ в очереди</b>\n"
-                f"Занят: <b>{busy_phrase}</b>\n"
+                f"⏳ <b>VIP-сервер «{server.name}» занят — заказ #{pos_num} в очереди</b>\n"
+                f"Свободно ориентировочно: <b>{busy_phrase}</b>\n"
                 f"Новый покупатель: {buyer_name} ({dur_str}) · Заказ <code>#{order_id}</code>"
             )
             return {
@@ -1327,17 +1387,27 @@ class RobloxVipService:
                     roblox_user_id=q_user.user_id,
                 )
                 busy = self.store.get_server_busy_rental(q_server.id, exclude_chat_id=chat_id)
-                busy_phrase = _format_busy_until_phrase(busy) if busy is not None else "совсем скоро"
+                if busy is not None:
+                    busy_phrase, ahead = _format_busy_eta_phrase(
+                        self.store,
+                        q_server.id,
+                        busy,
+                        before_rental_id=queued.id,
+                    )
+                    q_pos = ahead + 1
+                else:
+                    busy_phrase = "совсем скоро"
+                    q_pos = 1
                 return {
                     "handled": True,
                     "rental": updated_q,
                     "server": q_server,
                     "buyer_message": (
-                        f"✅ Ник {q_user.username} сохранён в очередь!\n"
-                        f"⏳ Сервер «{q_server.name}» пока занят {busy_phrase} — как только освободится, "
+                        f"✅ Ник {q_user.username} сохранён в очередь (№{q_pos})!\n"
+                        f"⏳ Сервер «{q_server.name}» пока занят {busy_phrase} — как только дойдёт ваша очередь, "
                         f"бот сам откроет доступ на {format_duration_human(queued.duration_hours)} и запустит таймер."
                     ),
-                    "admin_notice": f"📝 Игрок {q_user.username} указал ник для очереди на «{q_server.name}».",
+                    "admin_notice": f"📝 Игрок {q_user.username} указал ник для очереди №{q_pos} на «{q_server.name}».",
                     "needs_manual": False,
                 }
 

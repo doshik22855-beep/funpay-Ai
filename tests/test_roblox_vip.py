@@ -851,7 +851,7 @@ def test_vip_server_busy_warning_queue_and_ai_occupancy(tmp_path: Path) -> None:
         assert "Текущая занятость VIP-серверов прямо сейчас" in sys_prompt
         assert "Fisch: ЗАНЯТ до" in sys_prompt
 
-        # Buyer 2 pays for Fisch while Buyer 1 is still active -> queued + warned until МСК time!
+        # Buyer 2 pays for Fisch (12h -> 1st in queue) while Buyer 1 is still active
         s2 = await svc.handle_new_sale(
             order_id="ORD_B2",
             offer_id=85476438,
@@ -860,21 +860,41 @@ def test_vip_server_busy_warning_queue_and_ai_occupancy(tmp_path: Path) -> None:
         )
         assert s2 is not None and s2.get("queued") is True
         assert s2["rental"].status == "queued"
-        assert "занят другим игроком до" in s2["buyer_message"]
+        assert "сейчас занят до" in s2["buyer_message"]
+        assert "№1 в очереди" in s2["buyer_message"]
         assert "МСК" in s2["buyer_message"]
 
-        # Buyer 2 sends nick while queued -> stored safely without waiting_nick conflict
+        # Buyer 2 sends nick while queued -> stored safely as №1 without waiting_nick conflict
         q_nick = await svc.process_buyer_nick_message(chat_id="2002", text="Doshik_228")
         assert q_nick is not None
-        assert "сохранён в очередь" in q_nick["buyer_message"]
+        assert "сохранён в очередь (№1)" in q_nick["buyer_message"]
 
-        # Buyer 1's rental expires and gets revoked -> Buyer 2 is auto-promoted and granted immediately!
+        # Buyer 3 pays while Buyer 2 is already in queue -> MUST get cumulative ETA (+12h) and №2, NOT Buyer 2's time!
+        s3 = await svc.handle_new_sale(
+            order_id="ORD_B3",
+            offer_id=85476438,
+            buyer_name="ThirdBuyer",
+            buyer_chat_id="3003",
+        )
+        assert s3 is not None and s3.get("queued") is True
+        assert "№2 в очереди" in s3["buyer_message"]
+        assert "в очереди перед вами: 1 чел." in s3["buyer_message"]
+        assert s3["buyer_message"] != s2["buyer_message"]
+        # Cumulative remaining for Buyer 3 should exceed Buyer 1's 12h (12h + 12h -> ~23h+)
+        assert "23ч" in s3["buyer_message"] or "24ч" in s3["buyer_message"] or "1д" in s3["buyer_message"]
+
+        # AI sees cumulative occupancy including both queued buyers
+        summary_q = format_vip_occupancy_summary(store)
+        assert "в очереди ещё 2 чел." in summary_q
+
+        # Buyer 1's rental expires and gets revoked -> ONLY Buyer 2 is auto-promoted; Buyer 3 stays queued!
         store.update_vip_rental(s1["rental"].id, expires_at=time.time() - 10, status="expired")
         promoted = await svc.activate_next_queued_rental(srv)
         assert promoted is not None
         assert promoted["rental"].order_id == "ORD_B2"
         assert promoted["rental"].status == "active"
         assert "освободился" in promoted["buyer_message"]
+        assert store.get_vip_rental_by_order("ORD_B3").status == "queued"  # type: ignore[union-attr]
 
     asyncio.run(_run())
     store.close()

@@ -310,3 +310,186 @@ def test_auto_bind_offers_from_index(tmp_path: Path) -> None:
     assert r5 is not None and r5.server_id == srv_yba.id and r5.duration_hours == 1.0 and r5.access_mode == "friend"
     assert store.get_vip_offer_rule(104) is None
     store.close()
+
+
+def test_full_runner_e2e_vip_friend_kick_and_review_bonus(tmp_path: Path) -> None:
+    """Full pipeline: FunPay NewSale -> Buyer sends nick -> Roblox accept friend -> Expiry kick (block+unblock+unfriend) -> 5-star review +1h re-grant."""
+    from types import SimpleNamespace
+    from src.ai_client import AIResponse
+    from src.assistant import FunPayAIAssistant
+    from src.bridge import FunPayTelegramBridge
+    from src.funpay_runner import FunPayBotRunner
+
+    base = _make_settings(tmp_path)
+    settings = Settings(
+        **{**base.__dict__, "dry_run": False, "debounce_seconds": 0.05}
+    )
+    store = MemoryStore(settings.memory_db_path)
+
+    class _FakeAI:
+        async def complete(self, messages, **kwargs):
+            return AIResponse(text="Спасибо за отзыв и заказ!", model="fake")
+
+    roblox_calls: list[tuple[str, str]] = []
+    sent_fp_messages: list[tuple[object, str]] = []
+    sent_fp_reviews: list[tuple[str, str]] = []
+
+    class _FullMockRobloxClient(RobloxClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.friend_state = "RequestReceived"
+
+        async def resolve_from_message(self, text: str) -> RobloxUser | None:
+            if "doshik_228" in text.lower():
+                return RobloxUser(user_id=9001, username="Doshik_228", display_name="Doshik")
+            return None
+
+        async def get_authenticated_user(self, cookie: str) -> RobloxUser | None:
+            return RobloxUser(user_id=555, username="TwinVipHost", display_name="TwinVipHost")
+
+        async def get_friendship_status(self, cookie: str, my_user_id: int, target_user_id: int) -> str | None:
+            return self.friend_state
+
+        async def _authed_request(self, method: str, url: str, cookie: str, *, json_body=None):
+            roblox_calls.append((method, url))
+            if "accept-friend-request" in url or "request-friendship" in url:
+                self.friend_state = "Friends"
+            elif "unfriend" in url:
+                self.friend_state = "NotFriends"
+            return 200, {}, "{}", False
+
+    assistant = FunPayAIAssistant(settings, store, _FakeAI())  # type: ignore[arg-type]
+    bridge = FunPayTelegramBridge(settings, store)
+    bridge.vip = RobloxVipService(settings, store, client=_FullMockRobloxClient())
+    bridge.vip.set_cookie("good_cookie")
+
+    srv = store.create_or_update_vip_server(name="Blox Fruits", access_mode="friend")
+    store.set_vip_offer_rule(
+        85476001,
+        server_id=srv.id,
+        duration_hours=1.0,
+        offer_title="🎮 VIP Blox Fruits | ⏱ 1 ЧАС | ⚡ АВТО +1Ч ЗА ОТЗЫВ",
+        access_mode="friend",
+    )
+
+    class _FakeStorage:
+        def __init__(self) -> None:
+            self._bot_msgs: set[int] = set()
+
+        async def is_message_sent_by_bot(self, msg_id: int) -> bool:
+            return msg_id in self._bot_msgs
+
+    storage = _FakeStorage()
+
+    class _FakeFpBot:
+        initialized = True
+        userid = 999
+        username = "NFDOJFDSFI"
+
+        def __init__(self) -> None:
+            self.storage = storage
+
+        async def send_message(self, chat_id, text: str):
+            sent_fp_messages.append((chat_id, text))
+            return SimpleNamespace(id=999000 + len(sent_fp_messages))
+
+        async def get_offers(self, *args, **kwargs):
+            return []
+
+        async def review(self, order_id: str, text: str, rating: int = 0):
+            sent_fp_reviews.append((order_id, text))
+
+    fp_bot = _FakeFpBot()
+    bridge.attach_funpay_bot(fp_bot)  # type: ignore[arg-type]
+    runner = FunPayBotRunner(settings, assistant, bridge=bridge)
+    runner._last_counterparties_sync = time.time() + 9999
+
+    async def _run() -> None:
+        # 1. Sale arrives (qty=2 -> 2h)
+        order_page_sale = SimpleNamespace(
+            chat=SimpleNamespace(id=444555),
+            delivered_goods=None,
+            order_subcategory_id=1155,
+            amount=2,
+            short_description="🎮 VIP Blox Fruits | ⏱ 1 ЧАС | ⚡ АВТО +1Ч ЗА ОТЗЫВ",
+        )
+        sale_event = SimpleNamespace(
+            get_order_preview=lambda: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    id="ORD_E2E_1",
+                    counterparty=SimpleNamespace(id=3001, username="BuyerOne"),
+                    title="🎮 VIP Blox Fruits | ⏱ 1 ЧАС | ⚡ АВТО +1Ч ЗА ОТЗЫВ",
+                    total=SimpleNamespace(value=2.0, character="₽"),
+                ),
+            ),
+            get_order_page=lambda: asyncio.sleep(0, result=order_page_sale),
+        )
+        await runner.on_new_sale(sale_event, fp_bot)  # type: ignore[arg-type]
+        assert any("напишите в этот чат" in t.lower() and "TwinVipHost" in t for _, t in sent_fp_messages)
+        rental = store.get_vip_rental_by_order("ORD_E2E_1")
+        assert rental is not None and rental.status == "waiting_nick" and rental.duration_hours == 2.0
+
+        # 2. Buyer writes their Roblox nick in chat -> bot accepts friend request & starts 2h timer
+        buyer_msg_ev = SimpleNamespace(
+            message=SimpleNamespace(
+                id=70001,
+                chat_id=444555,
+                chat_identifier=444555,
+                chat_name="users-999-3001",
+                sender_id=3001,
+                sender_username="BuyerOne",
+                text="вот мой ник @Doshik_228 заявку кинул",
+                image_url=None,
+            )
+        )
+        await runner.on_new_message(buyer_msg_ev, fp_bot)  # type: ignore[arg-type]
+        await asyncio.sleep(0.15)
+        rental_active = store.get_vip_rental_by_order("ORD_E2E_1")
+        assert rental_active is not None and rental_active.status == "active"
+        assert rental_active.roblox_username == "Doshik_228"
+        assert any("accept-friend-request" in u for _, u in roblox_calls)
+        assert any("запущена на 2 ч." in t for _, t in sent_fp_messages)
+
+        # 3. Time expires -> bot evicts via block+unblock and unfriends
+        store.update_vip_rental(rental_active.id, expires_at=time.time() - 5)
+        _, to_expire = await bridge.vip.find_due_events()
+        assert len(to_expire) == 1
+        rev_res = await bridge.vip.revoke_rental_access(*to_expire[0])
+        assert rev_res.ok is True
+        store.update_vip_rental(rental_active.id, status="expired")
+        assert any("block-user" in u for _, u in roblox_calls)
+        assert any("unblock-user" in u for _, u in roblox_calls)
+        assert any("unfriend" in u for _, u in roblox_calls)
+
+        # 4. Buyer leaves a 5-star review -> bot replies to review, gives +1h bonus, re-sends friend request!
+        rev_calls_before = len(roblox_calls)
+        review_event = SimpleNamespace(
+            get_order_page=lambda: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    order_id="ORD_E2E_1",
+                    chat=SimpleNamespace(id=444555),
+                    short_description="🎮 VIP Blox Fruits | ⏱ 1 ЧАС",
+                    review=SimpleNamespace(
+                        reply=None,
+                        rating=5,
+                        text="все четко!",
+                        sender_username="BuyerOne",
+                    ),
+                ),
+            )
+        )
+        await runner.on_new_review(review_event, fp_bot)  # type: ignore[arg-type]
+        rental_bonused = store.get_vip_rental_by_order("ORD_E2E_1")
+        assert rental_bonused is not None
+        assert rental_bonused.review_bonus_granted is True
+        assert rental_bonused.status == "active"
+        assert rental_bonused.expires_at > time.time() + 3500
+        assert len(sent_fp_reviews) == 1
+        assert any("Спасибо за отзыв! Продлили" in t for _, t in sent_fp_messages)
+        assert any("request-friendship" in u for _, u in roblox_calls[rev_calls_before:])
+
+    asyncio.run(_run())
+    store.close()
+

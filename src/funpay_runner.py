@@ -412,11 +412,19 @@ class FunPayBotRunner:
             order_chat_id: int | str | None = None
             auto_delivered = False
             order_sub_id: int | None = None
+            order_amount: int = 1
+            order_short_title: str = title
             try:
                 order_page = await event.get_order_page()
                 order_chat_id = getattr(getattr(order_page, "chat", None), "id", None)
                 auto_delivered = bool(getattr(order_page, "delivered_goods", None))
                 order_sub_id = getattr(order_page, "order_subcategory_id", None)
+                raw_amt = getattr(order_page, "amount", None)
+                if isinstance(raw_amt, int) and raw_amt > 0:
+                    order_amount = raw_amt
+                short_d = getattr(order_page, "short_description", None)
+                if short_d:
+                    order_short_title = str(short_d)
             except Exception:
                 order_chat_id = None
 
@@ -456,8 +464,9 @@ class FunPayBotRunner:
 
             custom_post_msg = ""
             matched_offer_id: int | None = None
-            if self.bridge and title:
-                matched = self.bridge.find_offer_by_title(title, sub_id=order_sub_id)
+            lookup_title = order_short_title or title
+            if self.bridge and lookup_title:
+                matched = self.bridge.find_offer_by_title(lookup_title, sub_id=order_sub_id) or self.bridge.find_offer_by_title(title, sub_id=order_sub_id)
                 if matched:
                     oid = int(matched["offer_id"])
                     matched_offer_id = oid
@@ -479,7 +488,8 @@ class FunPayBotRunner:
                     offer_id=matched_offer_id,
                     buyer_name=buyer_name,
                     buyer_chat_id=str(order_chat_id),
-                    offer_title=title,
+                    offer_title=lookup_title,
+                    quantity=order_amount,
                 )
             if vip_sale_res is not None:
                 self.assistant.store.set_setting(f"greeted_order_{order_id}", "1")

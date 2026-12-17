@@ -24,7 +24,6 @@ def _make_settings(tmp_path: Path) -> Settings:
         dry_run=True,
         funpay_reply_prefix="🤖 [AI]",
         funpay_exception_users=(),
-        roblox_cookie="",
         telegram_bot_token="",
         telegram_admin_id=123,
         telegram_sim_delay_seconds=0.0,
@@ -81,7 +80,7 @@ class _StubRobloxClient(RobloxClient):
 
     async def revoke_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
         self.revoked_friends.append(target_user_id)
-        return RobloxActionResult(ok=True, action="unfriend", detail="Удалён из друзей")
+        return RobloxActionResult(ok=True, action="evicted_and_unfriended", detail="Кикнут и удалён из друзей")
 
     async def update_whitelist(
         self,
@@ -133,18 +132,15 @@ def test_link_sale_and_review_bonus(tmp_path: Path) -> None:
         assert rental.status == "active"
         assert rental.expires_at is not None
 
-        # Low rating gets no bonus
         no_bonus = await svc.process_review_bonus(order_id="ORD100", rating=3)
         assert no_bonus is None
 
-        # Good review adds +1h once
         old_exp = rental.expires_at
         bonus = await svc.process_review_bonus(order_id="ORD100", rating=5)
         assert bonus is not None
         assert bonus["rental"].review_bonus_granted is True
         assert bonus["rental"].expires_at >= old_exp + 3599
 
-        # Idempotent on duplicate review event
         dup = await svc.process_review_bonus(order_id="ORD100", rating=5)
         assert dup is None
 
@@ -171,19 +167,20 @@ def test_friend_nick_flow_and_expiry_kick(tmp_path: Path) -> None:
         assert sale["rental"].status == "waiting_nick"
         assert "TwinVipHost" in sale["buyer_message"]
 
-        # Non-existent nick triggers friendly retry prompt
-        bad = await svc.process_buyer_nick_message(chat_id="888", text="привет куда писать?")
-        assert bad is not None
-        assert "Не нашёл" in bad["buyer_message"]
+        bad_q = await svc.process_buyer_nick_message(chat_id="888", text="привет куда писать?")
+        assert bad_q is not None
+        assert "Жду ваш точный" in bad_q["buyer_message"]
 
-        # Real nick resolves and starts 1h timer
+        bad_nick = await svc.process_buyer_nick_message(chat_id="888", text="NoSuchRobloxUser999")
+        assert bad_nick is not None
+        assert "Не нашёл" in bad_nick["buyer_message"]
+
         good = await svc.process_buyer_nick_message(chat_id="888", text="мой ник @Doshik_228")
         assert good is not None
         assert good["needs_manual"] is False
         assert good["rental"].status == "active"
         assert stub.granted_friends == [9001]
 
-        # Fast-forward expiry and verify unfriend cleanup
         store.update_vip_rental(good["rental"].id, expires_at=time.time() - 10)
         _, to_expire = await svc.find_due_events()
         assert len(to_expire) == 1
@@ -246,6 +243,45 @@ def test_real_client_revoke_friend_evicts_and_unfriends() -> None:
     asyncio.run(_run())
 
 
+def test_quantity_multiplier_and_post_expiry_review_bonus(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "vip5.db")
+    srv = store.create_or_update_vip_server(name="Steal a Brainrot", access_mode="friend")
+    store.set_vip_offer_rule(777111, server_id=srv.id, duration_hours=1.0, offer_title="VIP 1 час", access_mode="friend")
+    stub = _StubRobloxClient(captcha_on_friend=False)
+    svc = RobloxVipService(_make_settings(tmp_path), store, client=stub)
+    svc.set_cookie("good_cookie")
+
+    async def _run() -> None:
+        sale = await svc.handle_new_sale(
+            order_id="ORD_QTY3",
+            offer_id=777111,
+            buyer_name="BrainrotBuyer",
+            buyer_chat_id="555",
+            quantity=3,
+        )
+        assert sale is not None
+        assert sale["rental"].duration_hours == 3.0
+        assert "3 ч." in sale["buyer_message"]
+
+        q = await svc.process_buyer_nick_message(chat_id="555", text="а мне 11 лет, сработает?")
+        assert q is not None
+        assert "любого возраста" in q["buyer_message"]
+
+        good = await svc.process_buyer_nick_message(chat_id="555", text="@Doshik_228")
+        assert good is not None and good["rental"].status == "active"
+        assert abs((good["rental"].expires_at - good["rental"].started_at) - 3 * 3600) < 5
+
+        store.update_vip_rental(good["rental"].id, status="expired", expires_at=time.time() - 30)
+        bonus = await svc.process_review_bonus(order_id="ORD_QTY3", rating=5)
+        assert bonus is not None
+        assert bonus["rental"].status == "active"
+        assert bonus["rental"].expires_at > time.time() + 3500
+        assert stub.granted_friends.count(9001) == 2
+
+    asyncio.run(_run())
+    store.close()
+
+
 def test_auto_bind_offers_from_index(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path / "vip4.db")
     srv_bf = store.create_or_update_vip_server(name="Blox Fruits", invite_link="https://rbx.test/bf")
@@ -254,7 +290,7 @@ def test_auto_bind_offers_from_index(tmp_path: Path) -> None:
     svc.set_cookie("good_cookie")
 
     lots = [
-        {"offer_id": 101, "title": "VIP СЕРВЕР Blox Fruits | 30 ДНЕЙ ССЫЛКОЙ", "sub_name": "Roblox / Blox Fruits"},
+        {"offer_id": 101, "title": "VIP СЕРВЕР Blox Fruits | 1 час", "sub_name": "Roblox / Blox Fruits"},
         {"offer_id": 102, "title": "VIP СЕРВЕР Blox Fruits | 3 часа", "sub_name": "Roblox / Blox Fruits"},
         {"offer_id": 103, "title": "ВИП сервер Fisch | 24 часа", "sub_name": "Roblox / Fisch"},
         {"offer_id": 104, "title": "Гайд по FPS Roblox", "sub_name": "Roblox / Прочее"},
@@ -263,11 +299,10 @@ def test_auto_bind_offers_from_index(tmp_path: Path) -> None:
     assert count == 3
 
     r1 = store.get_vip_offer_rule(101)
-    assert r1 is not None and r1.server_id == srv_bf.id and r1.duration_hours == 720.0 and r1.access_mode == "link"
+    assert r1 is not None and r1.server_id == srv_bf.id and r1.duration_hours == 1.0 and r1.access_mode == "friend"
     r2 = store.get_vip_offer_rule(102)
     assert r2 is not None and r2.server_id == srv_bf.id and r2.duration_hours == 3.0 and r2.access_mode == "friend"
     r3 = store.get_vip_offer_rule(103)
     assert r3 is not None and r3.server_id == srv_fisch.id and r3.duration_hours == 24.0 and r3.access_mode == "friend"
     assert store.get_vip_offer_rule(104) is None
     store.close()
-

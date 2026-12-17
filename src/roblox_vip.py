@@ -707,11 +707,11 @@ class RobloxVipService:
         buyer_name: str,
         buyer_chat_id: str,
         offer_title: str = "",
+        quantity: int = 1,
     ) -> dict[str, Any] | None:
         """Create rental record if `offer_id` or `offer_title` matches a VIP rule.
 
-        Returns a dict with keys: `rental`, `server`, `buyer_message`, `admin_notice`, `needs_manual`
-        or `None` if this lot is not a VIP rental lot.
+        Multiplies rule duration by `quantity` (e.g. buying 3x of a 1h lot grants 3h).
         """
         rule = self.store.get_vip_offer_rule(offer_id) if offer_id is not None else None
         if rule is None and offer_title:
@@ -731,11 +731,13 @@ class RobloxVipService:
         if existing is not None:
             return None
 
+        qty = max(1, int(quantity))
+        total_hours = rule.duration_hours * qty
         mode = self.resolve_mode(server, rule)
         now = dt.datetime.now(dt.timezone.utc).timestamp()
 
         if mode == "link":
-            expires = now + (rule.duration_hours * 3600.0)
+            expires = now + (total_hours * 3600.0)
             status = "active" if server.invite_link else "pending_manual"
             rental = self.store.create_vip_rental(
                 order_id=order_id,
@@ -744,7 +746,7 @@ class RobloxVipService:
                 buyer_name=buyer_name,
                 buyer_chat_id=buyer_chat_id,
                 access_mode="link",
-                duration_hours=rule.duration_hours,
+                duration_hours=total_hours,
                 status=status,
                 started_at=now if status == "active" else None,
                 expires_at=expires if status == "active" else None,
@@ -752,7 +754,7 @@ class RobloxVipService:
             if rental is None:
                 return None
 
-            dur_str = format_duration_human(rule.duration_hours)
+            dur_str = format_duration_human(total_hours)
             if server.invite_link:
                 buyer_msg = (
                     f"🎮 VIP-сервер «{server.name}» готов!\n"
@@ -790,13 +792,13 @@ class RobloxVipService:
             buyer_name=buyer_name,
             buyer_chat_id=buyer_chat_id,
             access_mode=mode,
-            duration_hours=rule.duration_hours,
+            duration_hours=total_hours,
             status="waiting_nick",
         )
         if rental is None:
             return None
 
-        dur_str = format_duration_human(rule.duration_hours)
+        dur_str = format_duration_human(total_hours)
         twin_hint = ""
         cookie = self.get_cookie()
         if mode == "friend" and cookie:
@@ -841,16 +843,24 @@ class RobloxVipService:
         if server is None:
             return None
 
+        candidates = extract_roblox_username_candidates(text)
         user = await self.client.resolve_from_message(text)
         if user is None:
+            if not candidates:
+                msg = (
+                    "Жду ваш точный @username в Roblox (подходит аккаунт любого возраста!).\n"
+                    "Напишите сюда одним словом логин вашего профиля (не Display Name), и бот сразу добавит вас в друзья 👇"
+                )
+            else:
+                msg = (
+                    "Не нашёл аккаунт Roblox с таким ником 🤔\n"
+                    "Проверьте, пожалуйста, опечатку и пришлите точный @username (именно логин из профиля, без Display Name)."
+                )
             return {
                 "handled": True,
                 "rental": rental,
                 "server": server,
-                "buyer_message": (
-                    "Не нашёл аккаунт Roblox с таким ником 🤔\n"
-                    "Пришлите, пожалуйста, одним словом ваш точный @username в Roblox (как в профиле, без Display Name)."
-                ),
+                "buyer_message": msg,
                 "admin_notice": "",
                 "needs_manual": False,
             }
@@ -879,7 +889,7 @@ class RobloxVipService:
             else:
                 link_line = f"\n🔗 Ссылка для входа: {server.invite_link}" if server.invite_link else ""
             if res.action == "friend_request_sent":
-                extra = "📩 Бот отправил вам заявку в друзья в Roblox — примите её, чтобы зайти на сервер!"
+                extra = f"📩 {res.detail} — примите заявку в Roblox, чтобы зайти на сервер!"
             elif res.action == "friend_accepted":
                 extra = "✅ Заявка в друзья принята автоматически — можно заходить!"
             elif res.action == "already_friends":
@@ -999,16 +1009,22 @@ class RobloxVipService:
 
         server = self.store.get_vip_server(updated.server_id)
         regrant_ok = True
+        regrant_detail = ""
         if was_revoked and server is not None and updated.access_mode in {"friend", "whitelist"}:
+            if updated.roblox_user_id is not None:
+                await self.client.unblock_user(self.get_cookie(), updated.roblox_user_id)
             res = await self.grant_rental_access(updated, server)
             regrant_ok = res.ok
+            regrant_detail = res.detail
 
         dur_b = format_duration_human(bonus_hours)
         exp_str = format_expiry_msk(updated.expires_at)
         chat_msg = (
             f"🎁 Спасибо за отзыв! Продлили вашу VIP-аренду ещё на +{dur_b} (новый срок: до {exp_str})."
         )
-        if was_revoked and not regrant_ok:
+        if was_revoked and regrant_ok and updated.access_mode == "friend":
+            chat_msg += f" {regrant_detail or 'Заявка в друзья снова отправлена'} — заходите в игру → Servers → Private Servers → Join!"
+        elif was_revoked and not regrant_ok:
             chat_msg += " Продавец сейчас вернёт доступ на сервер!"
 
         return {

@@ -662,3 +662,138 @@ def test_vip_takeover_still_delivers_nick_and_only_missing_preserves_manual(tmp_
     asyncio.run(_run())
     store.close()
 
+
+def test_real_funpay_newsale_without_event_get_order_page_and_instant_order_nick(tmp_path: Path) -> None:
+    """Real funpaybotengine NewSaleEvent & SaleClosedEvent lack `event.get_order_page`; bot.get_order_page + `имя персонажа` must deliver instantly."""
+    from types import SimpleNamespace
+    from src.ai_client import AIResponse
+    from src.assistant import FunPayAIAssistant
+    from src.bridge import FunPayTelegramBridge
+    from src.funpay_runner import FunPayBotRunner
+
+    base = _make_settings(tmp_path)
+    settings = Settings(**{**base.__dict__, "dry_run": False, "debounce_seconds": 0.05})
+    store = MemoryStore(settings.memory_db_path)
+
+    # Guard against NULL chat_id in upsert_buyer
+    store.upsert_buyer("fp_user:1", username="Test", user_id=1, chat_id=None)
+
+    class _FakeAI:
+        async def complete(self, messages, **kwargs):
+            return AIResponse(text="unused", model="fake")
+
+    sent_fp_messages: list[tuple[object, str]] = []
+    roblox_calls: list[str] = []
+
+    class _InstantMockRoblox(RobloxClient):
+        async def resolve_from_message(self, text: str) -> RobloxUser | None:
+            if "doshik_228" in text.lower():
+                return RobloxUser(user_id=9001, username="Doshik_228", display_name="Doshik")
+            return None
+
+        async def get_authenticated_user(self, cookie: str) -> RobloxUser | None:
+            return RobloxUser(user_id=555, username="TwinVipHost", display_name="TwinVipHost")
+
+        async def get_friendship_status(self, cookie: str, my_user_id: int, target_user_id: int) -> str | None:
+            return "RequestReceived"
+
+        async def _authed_request(self, method: str, url: str, cookie: str, *, json_body=None):
+            roblox_calls.append(url)
+            return 200, {}, "{}", False
+
+    class _FakeStorage:
+        async def is_message_sent_by_bot(self, msg_id: int) -> bool:
+            return False
+
+    class _FakeFpBot:
+        initialized = True
+        userid = 999
+        username = "NFDOJFDSFI"
+
+        def __init__(self) -> None:
+            self.storage = _FakeStorage()
+
+        async def get_order_page(self, order_id: str):
+            if order_id == "PX5XLSNY":
+                return SimpleNamespace(
+                    order_id="PX5XLSNY",
+                    chat=SimpleNamespace(id=310183119),
+                    delivered_goods=None,
+                    order_subcategory_id=2932,
+                    amount=1,
+                    short_description="🎮 VIP Fisch | ⏱ 12 ЧАСОВ | ⚡ АВТО +1Ч ЗА ОТЗЫВ",
+                    data={"имя персонажа": "Doshik_228"},
+                )
+            return None
+
+        async def send_message(self, chat_id, text: str):
+            sent_fp_messages.append((chat_id, text))
+            return SimpleNamespace(id=900 + len(sent_fp_messages))
+
+        async def get_offers(self, *args, **kwargs):
+            return []
+
+    assistant = FunPayAIAssistant(settings, store, _FakeAI())  # type: ignore[arg-type]
+    bridge = FunPayTelegramBridge(settings, store)
+    bridge.vip = RobloxVipService(settings, store, client=_InstantMockRoblox())
+    bridge.vip.set_cookie("good_cookie")
+
+    srv = store.create_or_update_vip_server(name="Fisch", access_mode="friend")
+    store.set_vip_offer_rule(
+        85476438,
+        server_id=srv.id,
+        duration_hours=12.0,
+        offer_title="🎮 VIP Fisch | ⏱ 12 ЧАСОВ | ⚡ АВТО +1Ч ЗА ОТЗЫВ",
+        access_mode="friend",
+    )
+
+    fp_bot = _FakeFpBot()
+    bridge.attach_funpay_bot(fp_bot)  # type: ignore[arg-type]
+    runner = FunPayBotRunner(settings, assistant, bridge=bridge)
+
+    async def _run() -> None:
+        # 1. Real NewSaleEvent: NO `get_order_page` attribute! Only `get_order_preview` + `message`
+        real_like_sale = SimpleNamespace(
+            message=SimpleNamespace(chat_identifier=310183119, chat_id=310183119),
+            get_order_preview=lambda: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    id="PX5XLSNY",
+                    counterparty=SimpleNamespace(id=11766500, username="ggml4"),
+                    title="🎮 VIP Fisch | ⏱ 12 ЧАСОВ | ⚡ АВТО +1Ч ЗА ОТЗЫВ, Услуги, 1 шт., Doshik_228",
+                    total=SimpleNamespace(value=11.0, character="₽"),
+                ),
+            ),
+        )
+        await runner.on_new_sale(real_like_sale, fp_bot)  # type: ignore[arg-type]
+        rental = store.get_vip_rental_by_order("PX5XLSNY")
+        assert rental is not None and rental.status == "active"
+        assert rental.roblox_username == "Doshik_228"
+        assert any("accept-friend-request" in u for u in roblox_calls)
+        assert any("Doshik_228" in t and "12 ч." in t for _, t in sent_fp_messages)
+
+        # 2. When bot.get_order_page returns None, fallback message.chat_identifier + upsert_buyer still succeeds without crash
+        fallback_sale = SimpleNamespace(
+            message=SimpleNamespace(chat_identifier=310183119, chat_id=310183119),
+            get_order_preview=lambda: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    id="NO_PAGE_ORD",
+                    counterparty=SimpleNamespace(id=11766501, username="NoPageBuyer"),
+                    title="🎮 VIP Fisch | ⏱ 12 ЧАСОВ | ⚡ АВТО +1Ч ЗА ОТЗЫВ",
+                    total=SimpleNamespace(value=11.0, character="₽"),
+                ),
+            ),
+        )
+        await runner.on_new_sale(fallback_sale, fp_bot)  # type: ignore[arg-type]
+        assert store.get_vip_rental_by_order("NO_PAGE_ORD") is not None
+
+        # 3. SaleClosedEvent without get_order_page also runs cleanly
+        closed_ev = SimpleNamespace(
+            message=SimpleNamespace(chat_identifier=310183119, chat_id=310183119, meta=SimpleNamespace(order_id="PX5XLSNY")),
+        )
+        await runner.on_sale_closed(closed_ev, fp_bot)  # type: ignore[arg-type]
+
+    asyncio.run(_run())
+    store.close()
+

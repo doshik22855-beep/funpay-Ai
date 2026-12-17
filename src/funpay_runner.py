@@ -410,14 +410,20 @@ class FunPayBotRunner:
             total_float = float(total_val) if isinstance(total_val, (int, float)) else None
             total_text = f"{total_val} {total_char}" if total_val is not None else "—"
 
-            order_chat_id: int | str | None = None
+            order_chat_id: int | str | None = (
+                getattr(getattr(event, "message", None), "chat_identifier", None)
+                or getattr(getattr(event, "message", None), "chat_id", None)
+            )
             auto_delivered = False
             order_sub_id: int | None = None
             order_amount: int = 1
             order_short_title: str = title
-            try:
-                order_page = await event.get_order_page()
-                order_chat_id = getattr(getattr(order_page, "chat", None), "id", None)
+            initial_nick: str = ""
+            order_page = await self._fetch_order_page_safe(event, bot, order_id)
+            if order_page is not None:
+                page_chat_id = getattr(getattr(order_page, "chat", None), "id", None)
+                if page_chat_id is not None:
+                    order_chat_id = page_chat_id
                 auto_delivered = bool(getattr(order_page, "delivered_goods", None))
                 order_sub_id = getattr(order_page, "order_subcategory_id", None)
                 raw_amt = getattr(order_page, "amount", None)
@@ -426,8 +432,13 @@ class FunPayBotRunner:
                 short_d = getattr(order_page, "short_description", None)
                 if short_d:
                     order_short_title = str(short_d)
-            except Exception:
-                order_chat_id = None
+                order_data = getattr(order_page, "data", None)
+                if isinstance(order_data, dict):
+                    for key_name in ("имя персонажа", "ник", "никнейм", "username", "nickname", "character name"):
+                        val = str(order_data.get(key_name) or "").strip()
+                        if val and val not in {"-", "—", "none"}:
+                            initial_nick = val
+                            break
 
             if order_id:
                 self.assistant.store.record_sale(
@@ -443,7 +454,7 @@ class FunPayBotRunner:
                         bkey,
                         username=buyer_name,
                         user_id=int(buyer_id),
-                        chat_id=str(order_chat_id) if order_chat_id is not None else None,
+                        chat_id=str(order_chat_id) if order_chat_id is not None else "",
                     )
                     self.assistant.store.add_memory(
                         scope="buyer",
@@ -491,6 +502,7 @@ class FunPayBotRunner:
                     buyer_chat_id=str(order_chat_id),
                     offer_title=lookup_title,
                     quantity=order_amount,
+                    initial_nick=initial_nick,
                 )
             if vip_sale_res is not None:
                 self.assistant.store.set_setting(f"greeted_order_{order_id}", "1")
@@ -527,14 +539,40 @@ class FunPayBotRunner:
                     )
                 )
         except Exception as exc:
-            logger.debug("Could not process NewSaleEvent: %s", exc)
+            logger.exception("Could not process NewSaleEvent: %s", exc)
+
+    async def _fetch_order_page_safe(self, event: object, bot: Bot, order_id: str) -> object | None:
+        """Fetch OrderPage via event method if present (NewReviewEvent) or `bot.get_order_page(order_id)`."""
+        getter = getattr(event, "get_order_page", None)
+        if callable(getter):
+            try:
+                return await getter()
+            except Exception as exc:
+                logger.debug("event.get_order_page failed for %s: %s", order_id, exc)
+        if order_id:
+            bot_getter = getattr(bot, "get_order_page", None)
+            if callable(bot_getter):
+                try:
+                    return await bot_getter(order_id)
+                except Exception as exc:
+                    logger.debug("bot.get_order_page(%s) failed: %s", order_id, exc)
+        return None
 
     async def on_sale_closed(self, event: SaleClosedEvent, bot: Bot) -> None:
         """Send a polite thank-you note after order confirmation if the owner isn't handling the chat."""
         try:
-            order_page = await event.get_order_page()
-            order_id = str(getattr(order_page, "order_id", "") or "")
-            chat_id = getattr(getattr(order_page, "chat", None), "id", None)
+            order_id = str(getattr(getattr(getattr(event, "message", None), "meta", None), "order_id", "") or "")
+            if not order_id and callable(getattr(event, "get_order_preview", None)):
+                preview = await event.get_order_preview()
+                order_id = str(getattr(preview, "id", "") or "")
+            chat_id: int | str | None = (
+                getattr(getattr(event, "message", None), "chat_identifier", None)
+                or getattr(getattr(event, "message", None), "chat_id", None)
+            )
+            order_page = await self._fetch_order_page_safe(event, bot, order_id)
+            if order_page is not None:
+                order_id = str(getattr(order_page, "order_id", "") or order_id)
+                chat_id = getattr(getattr(order_page, "chat", None), "id", None) or chat_id
             if not order_id or chat_id is None:
                 return
             if self.bridge and not self.bridge.auto_thank_enabled:
@@ -543,7 +581,7 @@ class FunPayBotRunner:
                 return
             asyncio.create_task(self._send_delayed_order_thanks(bot, chat_id, order_id))
         except Exception as exc:
-            logger.debug("Could not process SaleClosedEvent: %s", exc)
+            logger.exception("Could not process SaleClosedEvent: %s", exc)
 
     async def on_new_review(self, event: NewReviewEvent, bot: Bot) -> None:
         """Forward new reviews to Telegram and optionally post an AI reply to 4-5 star reviews."""
@@ -921,23 +959,43 @@ class FunPayBotRunner:
         )
 
         catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
-        try:
-            count = await sync_profile_lots(bot, catalog_path, store=self.assistant.store)
-            logger.info("Синхронизировано и изучено лотов профиля в %s: %d", catalog_path, count)
-            vip_created, vip_bound = self.vip.sync_servers_from_lots_index(
-                load_lots_index(self.assistant.store),
-                only_missing=True,
-            )
+        # Seed VIP bindings immediately (0ms) from DB cache or local lots_catalog.md so event loop starts without 45s delay
+        cached_idx = load_lots_index(self.assistant.store)
+        if not cached_idx and catalog_path.exists():
+            try:
+                seed_idx: list[dict[str, object]] = []
+                for line in catalog_path.read_text(encoding="utf-8").splitlines():
+                    m_lot = re.match(r"^-\s*\[#(\d+)\]\s*(.+?)(?:\s+—\s+.+)?$", line.strip())
+                    if m_lot:
+                        seed_idx.append({"offer_id": int(m_lot.group(1)), "title": m_lot.group(2), "sub_name": ""})
+                cached_idx = seed_idx
+            except Exception as exc:
+                logger.debug("Failed to seed VIP lots from %s: %s", catalog_path, exc)
+        if cached_idx:
+            vip_created, vip_bound = self.vip.sync_servers_from_lots_index(cached_idx, only_missing=True)
             if vip_created or vip_bound:
                 logger.info(
-                    "Авто-привязка VIP-лотов на старте: новых серверов=%d, новых привязок=%d",
+                    "Мгновенная пред-привязка VIP на старте: серверов=%d, привязок=%d",
                     vip_created,
                     vip_bound,
                 )
-        except Exception as exc:
-            logger.warning("Не удалось автоматически загрузить лоты профиля: %s", exc)
 
-        await self._refresh_counterparties(bot, force=True)
+        async def _startup_background_sync() -> None:
+            """Sync full offer catalog and counterparty list in background without blocking listen_events."""
+            try:
+                count = await sync_profile_lots(bot, catalog_path, store=self.assistant.store)
+                logger.info("Фоновая синхронизация лотов завершена (%s): %d", catalog_path, count)
+                vip_c, vip_b = self.vip.sync_servers_from_lots_index(
+                    load_lots_index(self.assistant.store),
+                    only_missing=True,
+                )
+                if vip_c or vip_b:
+                    logger.info("Допривязка VIP после фоновой синхронизации: серверов=%d, лотов=%d", vip_c, vip_b)
+            except Exception as exc:
+                logger.warning("Не удалось автоматически загрузить лоты профиля: %s", exc)
+            await self._refresh_counterparties(bot, force=True)
+
+        startup_sync_task = asyncio.create_task(_startup_background_sync())
 
         async def _smart_monitor_loop() -> None:
             """Check per-category FunPay raise timers every 30s and watch lot changes every 15m."""
@@ -1053,6 +1111,7 @@ class FunPayBotRunner:
         try:
             await bot.listen_events(dp, config=runner_cfg)
         finally:
+            startup_sync_task.cancel()
             monitor_task.cancel()
             for batch in list(self._batches.values()):
                 if batch.timer_task and not batch.timer_task.done():

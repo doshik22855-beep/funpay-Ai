@@ -724,6 +724,99 @@ class RobloxVipService:
             f"бот автоматически сразу добавит ещё +{format_duration_human(bonus_h)} к вашему таймеру!"
         )
 
+    async def _fulfill_rental_for_user(
+        self,
+        rental: VipRentalRecord,
+        server: VipServerRecord,
+        user: RobloxUser,
+        *,
+        prefix_line: str = "",
+    ) -> dict[str, Any]:
+        """Bind a resolved Roblox user to a rental, grant access, and return response payload."""
+        now = dt.datetime.now(dt.timezone.utc).timestamp()
+        updated = self.store.update_vip_rental(
+            rental.id,
+            roblox_username=user.username,
+            roblox_user_id=user.user_id,
+        )
+        assert updated is not None
+        res = await self.grant_rental_access(updated, server)
+        dur_str = format_duration_human(updated.duration_hours)
+
+        if res.ok:
+            expires = now + (updated.duration_hours * 3600.0)
+            final_rec = self.store.update_vip_rental(
+                updated.id,
+                status="active",
+                started_at=now,
+                expires_at=expires,
+                last_error="",
+            )
+            if updated.access_mode == "friend":
+                link_line = "\n📍 Как зайти: откройте игру → вкладка Servers → Private Servers → нажмите Join у сервера бота!"
+            else:
+                link_line = f"\n🔗 Ссылка для входа: {server.invite_link}" if server.invite_link else ""
+            if res.action == "friend_request_sent":
+                extra = f"📩 {res.detail} — примите заявку в Roblox, чтобы зайти на сервер!"
+            elif res.action == "friend_accepted":
+                extra = "✅ Заявка в друзья принята автоматически — можно заходить!"
+            elif res.action == "already_friends":
+                extra = "✅ Вы уже в друзьях — можно сразу заходить на сервер!"
+            else:
+                extra = "✅ Ваш аккаунт добавлен в Whitelist VIP-сервера — можно заходить!"
+
+            head = f"{prefix_line}\n" if prefix_line else ""
+            buyer_msg = (
+                f"{head}"
+                f"🎮 Ник {user.username} найден!\n"
+                f"{extra}{link_line}\n"
+                f"⏱ Аренда запущена на {dur_str} (до {format_expiry_msk(expires)})."
+                f"{self._bonus_promo_line()}"
+            )
+            admin_msg = (
+                f"✅ <b>Доступ к VIP выдан автоматически!</b>\n"
+                f"Сервер: <b>{server.name}</b> ({dur_str})\n"
+                f"Roblox: <b>{user.username}</b> (<code>{user.user_id}</code>)\n"
+                f"Статус Roblox: {res.detail}"
+            )
+            return {
+                "handled": True,
+                "rental": final_rec,
+                "server": server,
+                "buyer_message": buyer_msg,
+                "admin_notice": admin_msg,
+                "needs_manual": False,
+            }
+
+        pending_rec = self.store.update_vip_rental(
+            updated.id,
+            status="pending_manual",
+            last_error=res.detail,
+        )
+        head = f"{prefix_line}\n" if prefix_line else ""
+        buyer_msg = (
+            f"{head}"
+            f"🎮 Аккаунт {user.username} найден!\n"
+            f"⏳ Продавец получил ваш ник и подтвердит вход на сервер в течение пары минут — таймер пойдёт сразу после выдачи."
+        )
+        profile_url = f"https://www.roblox.com/users/{user.user_id}/profile"
+        admin_msg = (
+            f"🚨 <b>Нужно добавить игрока вручную [VIP_RENTAL#{updated.id}]</b>\n"
+            f"Причина: {res.detail}\n"
+            f"Сервер: <b>{server.name}</b> · Срок: <b>{dur_str}</b>\n"
+            f"Покупатель FunPay: {updated.buyer_name}\n"
+            f"Roblox: <b>{user.username}</b> · <a href=\"{profile_url}\">Открыть профиль Roblox</a>\n\n"
+            f"<i>Добавьте его и нажмите кнопку ниже — бот сам отпишет покупателю и включит таймер!</i>"
+        )
+        return {
+            "handled": True,
+            "rental": pending_rec,
+            "server": server,
+            "buyer_message": buyer_msg,
+            "admin_notice": admin_msg,
+            "needs_manual": True,
+        }
+
     async def handle_new_sale(
         self,
         *,
@@ -733,10 +826,12 @@ class RobloxVipService:
         buyer_chat_id: str,
         offer_title: str = "",
         quantity: int = 1,
+        initial_nick: str = "",
     ) -> dict[str, Any] | None:
         """Create rental record if `offer_id` or `offer_title` matches a VIP rule.
 
         Multiplies rule duration by `quantity` (e.g. buying 3x of a 1h lot grants 3h).
+        If `initial_nick` (from FunPay's order field) resolves in Roblox, delivers immediately.
         """
         rule = self.store.get_vip_offer_rule(offer_id) if offer_id is not None else None
         if rule is None and offer_title:
@@ -809,7 +904,7 @@ class RobloxVipService:
                 "needs_manual": True,
             }
 
-        # mode in ('friend', 'whitelist'): start waiting for Roblox username in chat
+        # mode in ('friend', 'whitelist'): start waiting for Roblox username or auto-fulfill from order field
         rental = self.store.create_vip_rental(
             order_id=order_id,
             server_id=server.id,
@@ -824,6 +919,17 @@ class RobloxVipService:
             return None
 
         dur_str = format_duration_human(total_hours)
+        clean_initial = (initial_nick or "").strip()
+        if clean_initial:
+            resolved_initial = await self.client.resolve_from_message(clean_initial)
+            if resolved_initial is not None:
+                return await self._fulfill_rental_for_user(
+                    rental,
+                    server,
+                    resolved_initial,
+                    prefix_line=f"🎮 Спасибо за аренду VIP-сервера «{server.name}» на {dur_str}!",
+                )
+
         twin_hint = ""
         cookie = self.get_cookie()
         if mode == "friend" and cookie:
@@ -832,8 +938,13 @@ class RobloxVipService:
                 twin_hint = f"\n👉 Также можете сразу кинуть заявку в друзья аккаунту <b>{me.username}</b> — так бот примет вас мгновенно!"
 
         plain_twin_hint = twin_hint.replace("<b>", "").replace("</b>", "")
+        initial_miss = (
+            f"\n⚠️ Ник из заказа («{clean_initial}») не найден в Roblox — проверьте опечатку."
+            if clean_initial
+            else ""
+        )
         buyer_msg = (
-            f"🎮 Спасибо за аренду VIP-сервера «{server.name}» на {dur_str}!\n"
+            f"🎮 Спасибо за аренду VIP-сервера «{server.name}» на {dur_str}!{initial_miss}\n"
             f"✏️ Напишите в этот чат ваш точный @username в Roblox (именно логин, не отображаемое имя) — "
             f"и бот сразу откроет вам доступ и запустит таймер.{plain_twin_hint}"
             f"{self._bonus_promo_line()}"
@@ -890,86 +1001,7 @@ class RobloxVipService:
                 "needs_manual": False,
             }
 
-        now = dt.datetime.now(dt.timezone.utc).timestamp()
-        updated = self.store.update_vip_rental(
-            rental.id,
-            roblox_username=user.username,
-            roblox_user_id=user.user_id,
-        )
-        assert updated is not None
-        res = await self.grant_rental_access(updated, server)
-        dur_str = format_duration_human(updated.duration_hours)
-
-        if res.ok:
-            expires = now + (updated.duration_hours * 3600.0)
-            final_rec = self.store.update_vip_rental(
-                updated.id,
-                status="active",
-                started_at=now,
-                expires_at=expires,
-                last_error="",
-            )
-            if updated.access_mode == "friend":
-                link_line = "\n📍 Как зайти: откройте игру → вкладка Servers → Private Servers → нажмите Join у сервера бота!"
-            else:
-                link_line = f"\n🔗 Ссылка для входа: {server.invite_link}" if server.invite_link else ""
-            if res.action == "friend_request_sent":
-                extra = f"📩 {res.detail} — примите заявку в Roblox, чтобы зайти на сервер!"
-            elif res.action == "friend_accepted":
-                extra = "✅ Заявка в друзья принята автоматически — можно заходить!"
-            elif res.action == "already_friends":
-                extra = "✅ Вы уже в друзьях — можно сразу заходить на сервер!"
-            else:
-                extra = "✅ Ваш аккаунт добавлен в Whitelist VIP-сервера — можно заходить!"
-
-            buyer_msg = (
-                f"🎮 Ник {user.username} найден!\n"
-                f"{extra}{link_line}\n"
-                f"⏱ Аренда запущена на {dur_str} (до {format_expiry_msk(expires)})."
-                f"{self._bonus_promo_line()}"
-            )
-            admin_msg = (
-                f"✅ <b>Доступ к VIP выдан автоматически!</b>\n"
-                f"Сервер: <b>{server.name}</b> ({dur_str})\n"
-                f"Roblox: <b>{user.username}</b> (<code>{user.user_id}</code>)\n"
-                f"Статус Roblox: {res.detail}"
-            )
-            return {
-                "handled": True,
-                "rental": final_rec,
-                "server": server,
-                "buyer_message": buyer_msg,
-                "admin_notice": admin_msg,
-                "needs_manual": False,
-            }
-
-        # Roblox required CAPTCHA / manual confirmation or missing cookie
-        pending_rec = self.store.update_vip_rental(
-            updated.id,
-            status="pending_manual",
-            last_error=res.detail,
-        )
-        buyer_msg = (
-            f"🎮 Аккаунт {user.username} найден!\n"
-            f"⏳ Продавец получил ваш ник и подтвердит вход на сервер в течение пары минут — таймер пойдёт сразу после выдачи."
-        )
-        profile_url = f"https://www.roblox.com/users/{user.user_id}/profile"
-        admin_msg = (
-            f"🚨 <b>Нужно добавить игрока вручную [VIP_RENTAL#{updated.id}]</b>\n"
-            f"Причина: {res.detail}\n"
-            f"Сервер: <b>{server.name}</b> · Срок: <b>{dur_str}</b>\n"
-            f"Покупатель FunPay: {updated.buyer_name}\n"
-            f"Roblox: <b>{user.username}</b> · <a href=\"{profile_url}\">Открыть профиль Roblox</a>\n\n"
-            f"<i>Добавьте его и нажмите кнопку ниже — бот сам отпишет покупателю и включит таймер!</i>"
-        )
-        return {
-            "handled": True,
-            "rental": pending_rec,
-            "server": server,
-            "buyer_message": buyer_msg,
-            "admin_notice": admin_msg,
-            "needs_manual": True,
-        }
+        return await self._fulfill_rental_for_user(rental, server, user)
 
     async def confirm_manual_grant(self, rental_id: int) -> tuple[VipRentalRecord | None, VipServerRecord | None, str]:
         """Confirm manual Roblox grant from Telegram and start countdown timer."""

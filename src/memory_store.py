@@ -413,9 +413,11 @@ class MemoryStore:
         *,
         username: str = "",
         user_id: int | None = None,
-        chat_id: str = "",
+        chat_id: str | None = "",
     ) -> None:
         now = time.time()
+        clean_user = str(username or "")
+        clean_chat = str(chat_id or "")
         self._execute(
             """
             INSERT INTO buyers (buyer_key, username, user_id, last_chat_id, updated_at)
@@ -426,7 +428,7 @@ class MemoryStore:
                 last_chat_id = CASE WHEN excluded.last_chat_id != '' THEN excluded.last_chat_id ELSE buyers.last_chat_id END,
                 updated_at = excluded.updated_at;
             """,
-            (buyer_key, username, user_id, chat_id, now),
+            (buyer_key, clean_user, user_id, clean_chat, now),
         )
 
     def add_message(

@@ -707,7 +707,8 @@ class RobloxVipService:
                 buyer_msg = (
                     f"🎮 VIP-сервер «{server.name}» готов!\n"
                     f"🔗 Ваша ссылка для входа: {server.invite_link}\n"
-                    f"⏱ Доступ на: {dur_str} (до {format_expiry_msk(expires)})."
+                    f"⏱ Доступ на: {dur_str} (до {format_expiry_msk(expires)}).\n"
+                    f"⚠️ Для входа по ссылке на аккаунте Roblox должен быть возраст 13+ (если не пускает — напишите сюда ваш @username)."
                     f"{self._bonus_promo_line()}"
                 )
                 admin_msg = (

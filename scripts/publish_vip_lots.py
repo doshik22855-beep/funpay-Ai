@@ -46,6 +46,9 @@ VIP_GAME_CATALOG: dict[str, VipGamePricing] = {
     "Evade": VipGamePricing("Evade", 4726, ((1, 1.20), (3, 3.00), (12, 7.00), (24, 11.00))),
     "Murder Mystery 2": VipGamePricing("Murder Mystery 2", 925, ((1, 1.00), (3, 2.50), (12, 5.50), (24, 9.00))),
     "Brookhaven": VipGamePricing("Brookhaven", 402, ((1, 1.50), (3, 3.50), (12, 7.50), (24, 12.00)), other_game_name="Brookhaven"),
+    "Dress to Impress": VipGamePricing("Dress to Impress", 874, ((1, 1.50), (3, 3.50), (12, 7.50), (24, 12.00))),
+    "Arsenal": VipGamePricing("Arsenal", 874, ((1, 1.20), (3, 3.00), (12, 7.00), (24, 11.00))),
+    "BedWars": VipGamePricing("BedWars", 874, ((1, 1.20), (3, 3.00), (12, 7.00), (24, 11.00))),
     "Build a Boat for Treasure": VipGamePricing("Build a Boat for Treasure", 402, ((1, 1.50), (3, 3.50), (12, 7.50), (24, 12.00)), other_game_name="Build a Boat for Treasure"),
     "Driving Empire": VipGamePricing("Driving Empire", 402, ((1, 1.50), (3, 3.50), (12, 7.50), (24, 12.00)), other_game_name="Driving Empire"),
     "Royale High": VipGamePricing("Royale High", 402, ((1, 1.50), (3, 3.50), (12, 7.50), (24, 12.00)), other_game_name="Royale High"),
@@ -64,8 +67,17 @@ def _dur_label(hours: int) -> str:
     return f"{hours} ЧАСОВ"
 
 
-def _build_copy(game: str, hours: int) -> tuple[str, str, str]:
+def _dur_label_en(hours: int) -> str:
+    if hours == 1:
+        return "1 HOUR"
+    if hours == 24:
+        return "24 HOURS (1 DAY)"
+    return f"{hours} HOURS"
+
+
+def _build_copy(game: str, hours: int) -> tuple[str, str, str, str]:
     dl = _dur_label(hours)
+    dl_en = _dur_label_en(hours)
     summary = f"🎮 VIP {game} | ⏱ {dl} | ⚡ АВТО +1Ч ЗА ОТЗЫВ"
     if len(summary) > 100:
         summary = f"🎮 VIP {game} | ⏱ {dl} | ⚡ АВТО +1Ч"
@@ -82,17 +94,31 @@ def _build_copy(game: str, hours: int) -> tuple[str, str, str]:
         f"— По окончании времени бот автоматически завершает аренду и кикает с сервера.\n"
         f"— Возврат невозможен после выдачи доступа к рабочему серверу."
     )
-    en_summary = f"VIP {game} | {dl} | 24/7 AUTO +1H FOR REVIEW"
-    return summary[:100], desc, en_summary[:100]
+    en_summary = f"VIP SERVER {game} | {dl_en} | 24/7 BOT AUTO-DELIVERY"
+    en_desc = (
+        f"Private (VIP) server in {game} — rental for {dl_en} (you can buy multiple units to stack hours).\n\n"
+        f"How automated 24/7 delivery works:\n"
+        f"1. Pay for the order.\n"
+        f"2. Our bot immediately asks for your exact Roblox @username in order chat.\n"
+        f"3. Accept or send a friend request — our bot opens access and starts the countdown timer.\n"
+        f"4. Works for any Roblox account age since joining is via Friends.\n\n"
+        f"Bonus: leave an honest review after getting access and our bot automatically adds +1 extra hour."
+    )
+    return summary[:100], desc, en_summary[:100], en_desc
+
+
+def _select_options(raw_html: str, field_name: str) -> list[str]:
+    t = HTMLParser(raw_html)
+    opts: list[str] = []
+    for opt in t.css(f"select[name='{field_name}'] option"):
+        val = (opt.attributes.get("value") or "").strip()
+        if val:
+            opts.append(val)
+    return opts
 
 
 def _pick_type_option(raw_html: str) -> str:
-    t = HTMLParser(raw_html)
-    opts = []
-    for sel in t.css("select[name='fields[type]'] option"):
-        val = sel.attributes.get("value") or sel.text(strip=True)
-        if val:
-            opts.append(val)
+    opts = _select_options(raw_html, "fields[type]")
     for preferred in ("VIP-сервер", "Услуги", "Прочее"):
         if preferred in opts:
             return preferred
@@ -100,12 +126,22 @@ def _pick_type_option(raw_html: str) -> str:
 
 
 def _pick_method_option(raw_html: str) -> str:
-    t = HTMLParser(raw_html)
-    for sel in t.css("select[name='fields[method]'] option"):
-        val = sel.attributes.get("value") or sel.text(strip=True)
-        if val:
-            return val
-    return "Прочее"
+    opts = _select_options(raw_html, "fields[method]")
+    for preferred in ("Прочее", "Другое", "С передачей"):
+        if preferred in opts:
+            return preferred
+    return opts[0] if opts else ""
+
+
+def _pick_game_option(raw_html: str, wanted: str) -> str:
+    opts = _select_options(raw_html, "fields[game]")
+    for opt in opts:
+        if opt.lower() == wanted.lower():
+            return opt
+    for opt in opts:
+        if wanted.lower() in opt.lower() or opt.lower() in wanted.lower():
+            return opt
+    return wanted
 
 
 async def publish_lots(games: list[str], *, dry_run: bool) -> None:
@@ -127,18 +163,33 @@ async def publish_lots(games: list[str], *, dry_run: bool) -> None:
         print(f"[DRY_RUN] Игр: {len(selected)}, лотов к публикации: {total}")
         for item in selected:
             for hrs, price in item.tiers:
-                summary, _, _ = _build_copy(item.name, hrs)
+                summary, _, _, _ = _build_copy(item.name, hrs)
                 print(f"  - sub={item.sub_id} | {price:.2f} ₽ | {summary}")
         return
 
     bot = Bot(golden_key=golden_key)
     await bot.update()
+    prof = await bot.get_profile_page(bot.userid)
+    existing_titles: set[str] = set()
+    for sub_map in (getattr(prof, "offers", None) or {}).values():
+        if not isinstance(sub_map, dict):
+            continue
+        for offers in sub_map.values():
+            for off in offers:
+                t = (getattr(off, "title", None) or "").strip().lower()
+                if t:
+                    existing_titles.add(t)
+
     created = 0
+    skipped = 0
     for item in selected:
         for hrs, price in item.tiers:
-            await asyncio.sleep(1.0)
+            summary, desc, en_summary, en_desc = _build_copy(item.name, hrs)
+            if summary.strip().lower() in existing_titles:
+                skipped += 1
+                continue
+            await asyncio.sleep(0.85)
             fields = await bot.get_offer_fields(SubcategoryType.OFFERS, item.sub_id)
-            summary, desc, en_summary = _build_copy(item.name, hrs)
             fields.fields_dict["active"] = "on"
             fields.fields_dict["price"] = f"{price:.2f}"
             fields.fields_dict["amount"] = "100"
@@ -146,7 +197,7 @@ async def publish_lots(games: list[str], *, dry_run: bool) -> None:
             if "fields[method]" in fields.fields_dict:
                 fields.fields_dict["fields[method]"] = _pick_method_option(fields.raw_source)
             if item.other_game_name and "fields[game]" in fields.fields_dict:
-                fields.fields_dict["fields[game]"] = item.other_game_name
+                fields.fields_dict["fields[game]"] = _pick_game_option(fields.raw_source, item.other_game_name)
             if "fields[name][ru]" in fields.fields_dict:
                 fields.fields_dict["fields[name][ru]"] = f"VIP {item.name}"
             if "fields[name][en]" in fields.fields_dict:
@@ -154,11 +205,20 @@ async def publish_lots(games: list[str], *, dry_run: bool) -> None:
             fields.fields_dict["fields[summary][ru]"] = summary
             fields.fields_dict["fields[summary][en]"] = en_summary
             fields.fields_dict["fields[desc][ru]"] = desc
-            fields.fields_dict["fields[desc][en]"] = desc
-            await bot.save_offer_fields(fields)
-            created += 1
-            print(f"[OK #{created}] {item.name} ({hrs}ч @ {price:.2f} ₽)")
-    print(f"DONE: опубликовано {created} лотов.")
+            fields.fields_dict["fields[desc][en]"] = en_desc
+            for k, val in list(fields.fields_dict.items()):
+                if k.startswith("fields[") and not val and k not in {"fields[payment_msg][ru]", "fields[payment_msg][en]"}:
+                    opts = _select_options(fields.raw_source, k)
+                    if opts:
+                        fields.fields_dict[k] = opts[0]
+            try:
+                await bot.save_offer_fields(fields)
+                existing_titles.add(summary.strip().lower())
+                created += 1
+                print(f"[OK #{created}] {item.name} ({hrs}ч @ {price:.2f} ₽)")
+            except Exception as exc:
+                print(f"[ERR] {item.name} ({hrs}ч): {exc} | {getattr(exc, 'fields', {})}")
+    print(f"DONE: опубликовано {created} лотов, пропущено дублей: {skipped}.")
 
 
 def main() -> None:

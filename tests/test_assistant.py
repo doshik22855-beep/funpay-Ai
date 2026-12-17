@@ -117,6 +117,13 @@ def test_assistant_loads_funpay_playbook_without_truncating_and_flags_scam_dispu
         assert "Пункт 1.1: без ТГ и ДС" in sys_prompt
         assert "ХВОСТ_КАТАЛОГА_НА_МЕСТЕ" in sys_prompt
         assert "Арбитраж" in sys_prompt
+        assert "СТРОГО ЛИЧНЫЙ" in sys_prompt
         assert out.needs_human is True
+
+        # Deprecated memory cleanup removes poisoned shared-server records
+        store.add_memory(scope="global", buyer_key=None, fact_key="old_vip", content="Сам сервер общий: другие арендаторы и почти пустой.")
+        store.add_memory(scope="global", buyer_key=None, fact_key="good_tip", content="За 5★ отзыв +1 час.")
+        assert store.purge_memories_by_substrings(("сервер общий", "другие арендаторы", "почти пустой")) == 1
+        assert len(store.list_memories(scope="global")) == 1
     finally:
         store.close()

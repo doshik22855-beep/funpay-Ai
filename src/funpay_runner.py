@@ -958,6 +958,12 @@ class FunPayBotRunner:
             self.settings.ai_model,
         )
 
+        purged = self.assistant.store.purge_memories_by_substrings(
+            ("сервер общий", "другие арендаторы", "почти пустой", "пусто или почти", "пустой или почти")
+        )
+        if purged:
+            logger.info("Очищено устаревших записей памяти (про общий сервер): %d", purged)
+
         catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
         # Seed VIP bindings immediately (0ms) from DB cache or local lots_catalog.md so event loop starts without 45s delay
         cached_idx = load_lots_index(self.assistant.store)

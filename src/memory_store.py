@@ -601,6 +601,20 @@ class MemoryStore:
     def delete_memory(self, memory_id: int) -> bool:
         return self._execute("DELETE FROM memories WHERE id = ?;", (memory_id,)) > 0
 
+    def purge_memories_by_substrings(self, phrases: tuple[str, ...]) -> int:
+        """Delete outdated memories whose content matches any deprecated substring (case-insensitive)."""
+        needles = tuple(p.strip().lower() for p in phrases if p.strip())
+        if not needles:
+            return 0
+        rows = self._fetchall("SELECT id, content FROM memories;")
+        deleted = 0
+        for row in rows:
+            low = str(row["content"] or "").lower()
+            if any(n in low for n in needles):
+                if self.delete_memory(int(row["id"])):
+                    deleted += 1
+        return deleted
+
     def clear_buyer_memories(self, buyer_key: str) -> int:
         return self._execute(
             "DELETE FROM memories WHERE scope = 'buyer' AND buyer_key = ?;",

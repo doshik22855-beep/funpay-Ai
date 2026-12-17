@@ -1062,6 +1062,20 @@ class RobloxVipService:
             f"бот автоматически сразу добавит ещё +{format_duration_human(bonus_h)} к вашему таймеру!"
         )
 
+    def build_expiry_buyer_message(self, rental: VipRentalRecord, server: VipServerRecord) -> str:
+        """Build polite end-of-rental message reminding buyer to confirm order on FunPay."""
+        bonus_h = self.get_review_bonus_hours()
+        review_tail = (
+            f" и оставьте отзыв 5★ — за него бот сразу вернёт доступ ещё на +{format_duration_human(bonus_h)}!"
+            if not rental.review_bonus_granted and bonus_h > 0
+            else "!"
+        )
+        return (
+            f"⏱ Время аренды VIP-сервера «{server.name}» по заказу #{rental.order_id} закончилось, доступ закрыт.\n"
+            f"✅ Не забудьте подтвердить выполнение заказа на FunPay{review_tail}\n"
+            f"Будем рады видеть вас снова!"
+        )
+
     async def _fulfill_rental_for_user(
         self,
         rental: VipRentalRecord,

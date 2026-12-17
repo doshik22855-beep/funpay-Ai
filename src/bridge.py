@@ -834,7 +834,7 @@ class FunPayTelegramBridge:
             if rental.buyer_chat_id:
                 await self.send_funpay_bot_message(
                     rental.buyer_chat_id,
-                    f"⏱ Аренда VIP-сервера «{server.name}» завершена. Спасибо за игру!",
+                    self.vip.build_expiry_buyer_message(rental, server),
                 )
             await self.dispatch_next_queued(server)
             return updated, True, res.detail

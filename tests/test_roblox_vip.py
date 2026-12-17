@@ -978,6 +978,9 @@ def test_vip_squad_friends_cap_kick_and_ai_passthrough(tmp_path: Path) -> None:
         # Expiry revokes ALL 4 players (main + 3 friends)
         rev_res = await svc.revoke_rental_access(store.get_vip_rental_by_id(res1["rental"].id), srv)  # type: ignore[arg-type]
         assert rev_res.ok is True
+        end_msg = svc.build_expiry_buyer_message(store.get_vip_rental_by_id(res1["rental"].id), srv)  # type: ignore[arg-type]
+        assert "Не забудьте подтвердить выполнение заказа" in end_msg
+        assert "+1 ч." in end_msg
         assert sorted(ro.revoked) == [9001, 9002, 9003, 9004]
         store.update_vip_rental(res1["rental"].id, status="expired", expires_at=time.time() - 10)
 

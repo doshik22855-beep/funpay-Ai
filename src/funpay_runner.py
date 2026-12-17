@@ -1066,7 +1066,7 @@ class FunPayBotRunner:
                         if res.ok:
                             updated = self.assistant.store.update_vip_rental(rental.id, status="expired", last_error="")
                             if rental.buyer_chat_id:
-                                end_msg = f"⏱ Время аренды VIP-сервера «{server.name}» закончилось, доступ закрыт. Будем рады видеть снова!"
+                                end_msg = self.vip.build_expiry_buyer_message(rental, server)
                                 if self.bridge:
                                     await self.bridge.send_funpay_bot_message(rental.buyer_chat_id, end_msg)
                                 elif not self.settings.dry_run:

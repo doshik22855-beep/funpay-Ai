@@ -1,0 +1,987 @@
+"""Roblox VIP server rental automation: API client, username parser, timers, and review bonus."""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import aiohttp
+
+if TYPE_CHECKING:
+    from src.config import Settings
+    from src.memory_store import MemoryStore, VipOfferRule, VipRentalRecord, VipServerRecord
+
+logger = logging.getLogger(__name__)
+
+_MSK = dt.timezone(dt.timedelta(hours=3))
+
+_STOP_WORDS = {
+    "roblox",
+    "funpay",
+    "blox",
+    "fruits",
+    "fruit",
+    "fisch",
+    "swarm",
+    "simulator",
+    "doors",
+    "adopt",
+    "vip",
+    "server",
+    "link",
+    "http",
+    "https",
+    "www",
+    "com",
+    "share",
+    "code",
+    "privet",
+    "spasibo",
+    "nick",
+    "username",
+    "name",
+    "friend",
+    "friends",
+    "please",
+    "pls",
+    "plz",
+    "help",
+    "ban",
+    "admin",
+}
+
+_PREFIX_USER_RE = re.compile(
+    r"(?:@|(?:ник|логин|акк|аккаунт|username|nick|user)\s*[:=\-–—]?\s*)([A-Za-z0-9_]{3,20})",
+    re.IGNORECASE,
+)
+_WORD_USER_RE = re.compile(r"\b([A-Za-z0-9_]{3,20})\b")
+
+
+@dataclass(frozen=True)
+class RobloxUser:
+    """Resolved public Roblox account."""
+
+    user_id: int
+    username: str
+    display_name: str
+
+
+@dataclass(frozen=True)
+class RobloxServerInfo:
+    """Discovered Roblox VIP server owned by the twin account."""
+
+    vip_server_id: int
+    name: str
+    game_name: str
+    universe_id: int | None
+    invite_link: str
+
+
+@dataclass(frozen=True)
+class RobloxActionResult:
+    """Outcome of a Roblox friend / whitelist / VIP link operation."""
+
+    ok: bool
+    action: str
+    detail: str = ""
+    needs_manual: bool = False
+    captcha_required: bool = False
+    new_invite_link: str = ""
+
+
+def format_duration_human(hours: float) -> str:
+    """Render rental duration concisely in Russian."""
+    if hours >= 24 and abs(hours % 24) < 0.05:
+        days = int(round(hours / 24))
+        return f"{days} дн."
+    if hours >= 1:
+        if abs(hours - round(hours)) < 0.05:
+            return f"{int(round(hours))} ч."
+        return f"{hours:.1f} ч."
+    mins = max(1, int(round(hours * 60)))
+    return f"{mins} мин."
+
+
+def format_expiry_msk(expires_at: float | None) -> str:
+    """Format UNIX timestamp as DD.MM HH:MM МСК."""
+    if expires_at is None:
+        return "после выдачи"
+    t = dt.datetime.fromtimestamp(expires_at, tz=_MSK)
+    return t.strftime("%d.%m %H:%M МСК")
+
+
+def format_remaining_human(expires_at: float | None, now: float | None = None) -> str:
+    """Format remaining rental time in compact Russian form."""
+    if expires_at is None:
+        return "ждёт старт"
+    ref = now if now is not None else dt.datetime.now(dt.timezone.utc).timestamp()
+    rem = int(expires_at - ref)
+    if rem <= 0:
+        return "истекло"
+    days, rem = divmod(rem, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"{days}д {hours}ч"
+    if hours > 0:
+        return f"{hours}ч {mins}м"
+    return f"{max(1, mins)}м"
+
+
+def _is_plausible_roblox_username(token: str) -> bool:
+    """Validate basic Roblox username syntax (3-20 chars, <=1 underscore, has ASCII letter)."""
+    if not (3 <= len(token) <= 20):
+        return False
+    if token.lower() in _STOP_WORDS:
+        return False
+    if token.startswith("_") or token.endswith("_"):
+        return False
+    if token.count("_") > 1:
+        return False
+    if not any("a" <= ch.lower() <= "z" for ch in token):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9_]+", token))
+
+
+def extract_roblox_username_candidates(text: str) -> list[str]:
+    """Extract likely Roblox usernames from buyer message text, prioritized."""
+    if not text:
+        return []
+    # Strip URLs so share links or domains aren't misread as nicknames.
+    cleaned = re.sub(r"https?://\S+", " ", text)
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    for match in _PREFIX_USER_RE.finditer(cleaned):
+        cand = match.group(1).strip()
+        if _is_plausible_roblox_username(cand) and cand.lower() not in seen:
+            seen.add(cand.lower())
+            ordered.append(cand)
+
+    for match in _WORD_USER_RE.finditer(cleaned):
+        cand = match.group(1).strip()
+        if _is_plausible_roblox_username(cand) and cand.lower() not in seen:
+            seen.add(cand.lower())
+            ordered.append(cand)
+
+    return ordered[:8]
+
+
+class RobloxClient:
+    """Lightweight async client for public lookup and `.ROBLOSECURITY` VIP/friend endpoints."""
+
+    def __init__(self, timeout_seconds: float = 15.0) -> None:
+        self.timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+
+    @staticmethod
+    def _headers(cookie: str = "", csrf: str = "") -> dict[str, str]:
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        }
+        if cookie:
+            clean_cookie = cookie.strip()
+            if clean_cookie.startswith(".ROBLOSECURITY="):
+                headers["Cookie"] = clean_cookie
+            else:
+                headers["Cookie"] = f".ROBLOSECURITY={clean_cookie}"
+        if csrf:
+            headers["X-CSRF-Token"] = csrf
+        return headers
+
+    @staticmethod
+    def _looks_like_captcha(status: int, headers: Any, body_text: str) -> bool:
+        if headers.get("rblx-challenge-id") or headers.get("Rblx-Challenge-Id"):
+            return True
+        low = (body_text or "").lower()
+        return status == 403 and ("captcha" in low or "challenge" in low or "arkose" in low)
+
+    async def _authed_request(
+        self,
+        method: str,
+        url: str,
+        cookie: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any] | list[Any] | None, str, bool]:
+        """Perform an authenticated Roblox web request with automatic X-CSRF-Token refresh."""
+        clean = (cookie or "").strip()
+        if not clean:
+            return 401, None, "ROBLOX_COOKIE не настроен", False
+
+        csrf = ""
+        async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            for attempt in range(2):
+                async with session.request(
+                    method,
+                    url,
+                    headers=self._headers(clean, csrf),
+                    json=json_body,
+                ) as resp:
+                    text = await resp.text()
+                    new_csrf = resp.headers.get("x-csrf-token") or resp.headers.get("X-CSRF-Token") or ""
+                    if resp.status == 403 and new_csrf and attempt == 0:
+                        csrf = new_csrf
+                        continue
+                    is_captcha = self._looks_like_captcha(resp.status, resp.headers, text)
+                    data: Any = None
+                    try:
+                        data = await resp.json(content_type=None)
+                    except Exception:
+                        data = None
+                    return resp.status, data, text, is_captcha
+        return 500, None, "Unexpected retry termination", False
+
+    async def resolve_usernames(self, usernames: list[str]) -> dict[str, RobloxUser]:
+        """Batch-resolve exact Roblox usernames using public API (no auth required)."""
+        cleaned = [u.strip() for u in usernames if u.strip()][:20]
+        if not cleaned:
+            return {}
+        url = "https://users.roblox.com/v1/usernames/users"
+        payload = {"usernames": cleaned, "excludeBannedUsers": True}
+        async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            async with session.post(url, json=payload, headers=self._headers()) as resp:
+                if resp.status != 200:
+                    logger.debug("Roblox username lookup failed (%s): %s", resp.status, await resp.text())
+                    return {}
+                data = await resp.json(content_type=None)
+
+        out: dict[str, RobloxUser] = {}
+        for item in (data or {}).get("data", []):
+            uname = str(item.get("name") or "")
+            uid = item.get("id")
+            if uname and isinstance(uid, int):
+                out[uname.lower()] = RobloxUser(
+                    user_id=uid,
+                    username=uname,
+                    display_name=str(item.get("displayName") or uname),
+                )
+        return out
+
+    async def resolve_from_message(self, text: str) -> RobloxUser | None:
+        """Find the first valid Roblox account mentioned in a buyer chat message."""
+        candidates = extract_roblox_username_candidates(text)
+        if not candidates:
+            return None
+        resolved = await self.resolve_usernames(candidates)
+        for cand in candidates:
+            hit = resolved.get(cand.lower())
+            if hit is not None:
+                return hit
+        return None
+
+    async def get_authenticated_user(self, cookie: str) -> RobloxUser | None:
+        """Verify `.ROBLOSECURITY` cookie and return authenticated twin account info."""
+        status, data, _, _ = await self._authed_request(
+            "GET",
+            "https://users.roblox.com/v1/users/authenticated",
+            cookie,
+        )
+        if status != 200 or not isinstance(data, dict):
+            return None
+        uid = data.get("id")
+        name = str(data.get("name") or "")
+        if not isinstance(uid, int) or not name:
+            return None
+        return RobloxUser(
+            user_id=uid,
+            username=name,
+            display_name=str(data.get("displayName") or name),
+        )
+
+    async def list_my_private_servers(self, cookie: str) -> list[RobloxServerInfo]:
+        """List private servers owned by the authenticated Roblox account."""
+        status, data, _, _ = await self._authed_request(
+            "GET",
+            "https://games.roblox.com/v1/private-servers/my-private-servers?itemsPerPage=50",
+            cookie,
+        )
+        if status != 200 or not isinstance(data, dict):
+            return []
+        servers: list[RobloxServerInfo] = []
+        for item in data.get("data", []) or []:
+            sid = item.get("vipServerId") or item.get("id")
+            if not isinstance(sid, int):
+                continue
+            game = item.get("game") or {}
+            servers.append(
+                RobloxServerInfo(
+                    vip_server_id=sid,
+                    name=str(item.get("name") or game.get("name") or f"VIP #{sid}"),
+                    game_name=str(game.get("name") or ""),
+                    universe_id=int(game["universeId"]) if isinstance(game.get("universeId"), int) else None,
+                    invite_link=str(item.get("link") or ""),
+                )
+            )
+        return servers
+
+    async def get_friendship_status(
+        self,
+        cookie: str,
+        my_user_id: int,
+        target_user_id: int,
+    ) -> str | None:
+        status, data, _, _ = await self._authed_request(
+            "GET",
+            f"https://friends.roblox.com/v1/users/{int(my_user_id)}/friends/statuses?userIds={int(target_user_id)}",
+            cookie,
+        )
+        if status != 200 or not isinstance(data, dict):
+            return None
+        items = data.get("data") or []
+        if items and isinstance(items[0], dict):
+            return str(items[0].get("status") or "")
+        return None
+
+    async def grant_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
+        """Accept incoming friend request if present, otherwise send friend request."""
+        if not (cookie or "").strip():
+            return RobloxActionResult(
+                ok=False,
+                action="friend_add",
+                detail="Roblox cookie не задан — подтвердите добавление вручную",
+                needs_manual=True,
+            )
+
+        me = await self.get_authenticated_user(cookie)
+        if me is None:
+            return RobloxActionResult(
+                ok=False,
+                action="friend_add",
+                detail="Roblox cookie устарел или невалиден",
+                needs_manual=True,
+            )
+
+        fstatus = await self.get_friendship_status(cookie, me.user_id, target_user_id)
+        if fstatus == "Friends":
+            return RobloxActionResult(ok=True, action="already_friends", detail=f"Уже в друзьях у @{me.username}")
+
+        if fstatus == "RequestReceived":
+            st, _, txt, cap = await self._authed_request(
+                "POST",
+                f"https://friends.roblox.com/v1/users/{int(target_user_id)}/accept-friend-request",
+                cookie,
+                json_body={},
+            )
+            if st == 200:
+                return RobloxActionResult(ok=True, action="friend_accepted", detail=f"Принята заявка в @{me.username}")
+            return RobloxActionResult(
+                ok=False,
+                action="friend_accept",
+                detail=f"Roblox {st}: {txt[:160]}",
+                needs_manual=True,
+                captcha_required=cap,
+            )
+
+        if fstatus == "RequestSent":
+            return RobloxActionResult(
+                ok=True,
+                action="friend_request_sent",
+                detail=f"Заявка уже отправлена от @{me.username}",
+            )
+
+        st, _, txt, cap = await self._authed_request(
+            "POST",
+            f"https://friends.roblox.com/v1/users/{int(target_user_id)}/request-friendship",
+            cookie,
+            json_body={"friendshipOriginSourceType": "UserProfile"},
+        )
+        if st == 200:
+            return RobloxActionResult(
+                ok=True,
+                action="friend_request_sent",
+                detail=f"Отправлена заявка от @{me.username}",
+            )
+        return RobloxActionResult(
+            ok=False,
+            action="friend_request",
+            detail="Roblox запросил капчу/подтверждение — добавьте игрока вручную" if cap else f"Roblox {st}: {txt[:160]}",
+            needs_manual=True,
+            captcha_required=cap,
+        )
+
+    async def revoke_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
+        """Remove buyer from twin account friends list on expiry."""
+        if not (cookie or "").strip():
+            return RobloxActionResult(ok=False, action="unfriend", detail="Нет cookie", needs_manual=True)
+        st, _, txt, cap = await self._authed_request(
+            "POST",
+            f"https://friends.roblox.com/v1/users/{int(target_user_id)}/unfriend",
+            cookie,
+            json_body={},
+        )
+        if st == 200:
+            return RobloxActionResult(ok=True, action="unfriend", detail="Удалён из друзей")
+        return RobloxActionResult(
+            ok=False,
+            action="unfriend",
+            detail=f"Roblox {st}: {txt[:160]}",
+            needs_manual=True,
+            captcha_required=cap,
+        )
+
+    @staticmethod
+    def _extract_allowed_user_ids(server_json: dict[str, Any]) -> tuple[list[int], dict[str, Any], str]:
+        """Extract whitelist user IDs and structural metadata from `GET /v1/vip-servers/{id}`."""
+        perms = server_json.get("permissions")
+        target = perms if isinstance(perms, dict) else server_json
+        key = "allowedUsers" if "allowedUsers" in target else "users"
+        raw_list = target.get(key) or []
+        ids: list[int] = []
+        for entry in raw_list:
+            if isinstance(entry, int):
+                ids.append(entry)
+            elif isinstance(entry, dict) and isinstance(entry.get("id"), int):
+                ids.append(int(entry["id"]))
+        return ids, target, key
+
+    async def update_whitelist(
+        self,
+        cookie: str,
+        vip_server_id: int,
+        target_user_id: int,
+        *,
+        allow: bool,
+    ) -> RobloxActionResult:
+        """Add or remove a userId from a Roblox VIP server's allowed members list."""
+        action = "whitelist_add" if allow else "whitelist_remove"
+        if not (cookie or "").strip():
+            return RobloxActionResult(ok=False, action=action, detail="Нет cookie", needs_manual=True)
+
+        st, data, txt, cap = await self._authed_request(
+            "GET",
+            f"https://games.roblox.com/v1/vip-servers/{int(vip_server_id)}",
+            cookie,
+        )
+        if st != 200 or not isinstance(data, dict):
+            return RobloxActionResult(
+                ok=False,
+                action=action,
+                detail=f"GET vip-server {st}: {txt[:160]}",
+                needs_manual=True,
+                captcha_required=cap,
+            )
+
+        ids, meta, list_key = self._extract_allowed_user_ids(data)
+        if allow:
+            if target_user_id not in ids:
+                ids.append(int(target_user_id))
+        else:
+            ids = [uid for uid in ids if uid != int(target_user_id)]
+
+        payload: dict[str, Any] = {
+            "friendsAllowed": bool(meta.get("friendsAllowed", True)),
+            "clanAllowed": bool(meta.get("clanAllowed", False)),
+            list_key: ids,
+        }
+        if data.get("name"):
+            payload["name"] = str(data["name"])
+
+        pst, _, ptxt, pcap = await self._authed_request(
+            "PATCH",
+            f"https://games.roblox.com/v1/vip-servers/{int(vip_server_id)}/permissions",
+            cookie,
+            json_body=payload,
+        )
+        if pst == 200:
+            return RobloxActionResult(
+                ok=True,
+                action=action,
+                detail="Добавлен в Whitelist сервера" if allow else "Удалён из Whitelist сервера",
+            )
+        return RobloxActionResult(
+            ok=False,
+            action=action,
+            detail=f"PATCH permissions {pst}: {ptxt[:160]}",
+            needs_manual=True,
+            captcha_required=pcap,
+        )
+
+    async def regenerate_vip_link(self, cookie: str, vip_server_id: int) -> RobloxActionResult:
+        """Ask Roblox to rotate the private server join code."""
+        if not (cookie or "").strip():
+            return RobloxActionResult(ok=False, action="regen_link", detail="Нет cookie", needs_manual=True)
+        st, data, txt, cap = await self._authed_request(
+            "PATCH",
+            f"https://games.roblox.com/v1/vip-servers/{int(vip_server_id)}",
+            cookie,
+            json_body={"newJoinCode": True},
+        )
+        if st == 200 and isinstance(data, dict):
+            new_link = str(data.get("link") or "")
+            return RobloxActionResult(
+                ok=True,
+                action="regen_link",
+                detail="Ссылка VIP-сервера обновлена",
+                new_invite_link=new_link,
+            )
+        return RobloxActionResult(
+            ok=False,
+            action="regen_link",
+            detail=f"PATCH vip-server {st}: {txt[:160]}",
+            needs_manual=True,
+            captcha_required=cap,
+        )
+
+
+class RobloxVipService:
+    """High-level coordinator uniting FunPay events, DB timers, and Roblox API."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        store: MemoryStore,
+        client: RobloxClient | None = None,
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.client = client or RobloxClient()
+
+    def get_cookie(self) -> str:
+        stored = self.store.get_setting("roblox_cookie", "").strip()
+        return stored or self.settings.roblox_cookie
+
+    def set_cookie(self, cookie: str) -> None:
+        self.store.set_setting("roblox_cookie", (cookie or "").strip())
+
+    def get_review_bonus_hours(self) -> float:
+        raw = self.store.get_setting("vip_review_bonus_hours", "1").strip()
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 1.0
+
+    def set_review_bonus_hours(self, hours: float) -> None:
+        self.store.set_setting("vip_review_bonus_hours", str(max(0.0, float(hours))))
+
+    def get_auto_rotate_hourly_links(self) -> bool:
+        return self.store.get_setting("vip_auto_rotate_hourly", "0") == "1"
+
+    def set_auto_rotate_hourly_links(self, enabled: bool) -> None:
+        self.store.set_setting("vip_auto_rotate_hourly", "1" if enabled else "0")
+
+    def resolve_mode(self, server: VipServerRecord, rule: VipOfferRule) -> str:
+        if rule.access_mode in {"link", "friend", "whitelist"}:
+            return rule.access_mode
+        if server.access_mode in {"link", "friend", "whitelist"}:
+            return server.access_mode
+        return "link"
+
+    async def grant_rental_access(
+        self,
+        rental: VipRentalRecord,
+        server: VipServerRecord,
+    ) -> RobloxActionResult:
+        """Execute Roblox-side grant for friend/whitelist or link validation."""
+        mode = rental.access_mode
+        if mode == "link":
+            if server.invite_link:
+                return RobloxActionResult(ok=True, action="link_delivery", detail="Ссылка готова")
+            return RobloxActionResult(
+                ok=False,
+                action="link_delivery",
+                detail="Ссылка VIP-сервера не задана в настройках!",
+                needs_manual=True,
+            )
+
+        if rental.roblox_user_id is None:
+            return RobloxActionResult(ok=False, action=mode, detail="Не указан roblox_user_id", needs_manual=True)
+
+        cookie = self.get_cookie()
+        if mode == "whitelist" and server.vip_server_id:
+            return await self.client.update_whitelist(
+                cookie,
+                server.vip_server_id,
+                rental.roblox_user_id,
+                allow=True,
+            )
+        return await self.client.grant_friend(cookie, rental.roblox_user_id)
+
+    async def revoke_rental_access(
+        self,
+        rental: VipRentalRecord,
+        server: VipServerRecord,
+    ) -> RobloxActionResult:
+        """Revoke buyer access when timer expires."""
+        mode = rental.access_mode
+        cookie = self.get_cookie()
+        if mode == "link":
+            if (
+                self.get_auto_rotate_hourly_links()
+                and rental.duration_hours < 48
+                and server.vip_server_id
+                and cookie
+            ):
+                res = await self.client.regenerate_vip_link(cookie, server.vip_server_id)
+                if res.ok and res.new_invite_link:
+                    self.store.create_or_update_vip_server(
+                        server_id=server.id,
+                        name=server.name,
+                        invite_link=res.new_invite_link,
+                        vip_server_id=server.vip_server_id,
+                        universe_id=server.universe_id,
+                        access_mode=server.access_mode,
+                        max_slots=server.max_slots,
+                        notes=server.notes,
+                    )
+                return res
+            return RobloxActionResult(ok=True, action="link_expired", detail="Срок аренды по ссылке истёк")
+
+        if rental.roblox_user_id is None:
+            return RobloxActionResult(ok=True, action="no_user", detail="UserID отсутствует")
+
+        if mode == "whitelist" and server.vip_server_id:
+            return await self.client.update_whitelist(
+                cookie,
+                server.vip_server_id,
+                rental.roblox_user_id,
+                allow=False,
+            )
+        return await self.client.revoke_friend(cookie, rental.roblox_user_id)
+
+    def _bonus_promo_line(self) -> str:
+        bonus_h = self.get_review_bonus_hours()
+        if bonus_h <= 0:
+            return ""
+        return f"\n🎁 Бонус: оставьте честный отзыв после получения доступа — бот автоматически продлит аренду ещё на +{format_duration_human(bonus_h)}!"
+
+    async def handle_new_sale(
+        self,
+        *,
+        order_id: str,
+        offer_id: int | None,
+        buyer_name: str,
+        buyer_chat_id: str,
+        offer_title: str = "",
+    ) -> dict[str, Any] | None:
+        """Create rental record if `offer_id` or `offer_title` matches a VIP rule.
+
+        Returns a dict with keys: `rental`, `server`, `buyer_message`, `admin_notice`, `needs_manual`
+        or `None` if this lot is not a VIP rental lot.
+        """
+        rule = self.store.get_vip_offer_rule(offer_id) if offer_id is not None else None
+        if rule is None and offer_title:
+            low_title = offer_title.strip().lower()
+            for candidate in self.store.list_vip_offer_rules():
+                ct = candidate.offer_title.strip().lower()
+                if ct and (ct == low_title or ct in low_title or low_title in ct):
+                    rule = candidate
+                    offer_id = candidate.offer_id
+                    break
+        if rule is None:
+            return None
+        server = self.store.get_vip_server(rule.server_id)
+        if server is None:
+            return None
+        existing = self.store.get_vip_rental_by_order(order_id)
+        if existing is not None:
+            return None
+
+        mode = self.resolve_mode(server, rule)
+        now = dt.datetime.now(dt.timezone.utc).timestamp()
+
+        if mode == "link":
+            expires = now + (rule.duration_hours * 3600.0)
+            status = "active" if server.invite_link else "pending_manual"
+            rental = self.store.create_vip_rental(
+                order_id=order_id,
+                server_id=server.id,
+                offer_id=offer_id,
+                buyer_name=buyer_name,
+                buyer_chat_id=buyer_chat_id,
+                access_mode="link",
+                duration_hours=rule.duration_hours,
+                status=status,
+                started_at=now if status == "active" else None,
+                expires_at=expires if status == "active" else None,
+            )
+            if rental is None:
+                return None
+
+            dur_str = format_duration_human(rule.duration_hours)
+            if server.invite_link:
+                buyer_msg = (
+                    f"🎮 VIP-сервер «{server.name}» готов!\n"
+                    f"🔗 Ваша ссылка для входа: {server.invite_link}\n"
+                    f"⏱ Доступ на: {dur_str} (до {format_expiry_msk(expires)})."
+                    f"{self._bonus_promo_line()}"
+                )
+                admin_msg = (
+                    f"🎮 <b>VIP-ссылка выдана автоматически</b>\n"
+                    f"Сервер: <b>{server.name}</b> · Срок: <b>{dur_str}</b>\n"
+                    f"Покупатель: {buyer_name} · Заказ <code>#{order_id}</code>"
+                )
+                return {
+                    "rental": rental,
+                    "server": server,
+                    "buyer_message": buyer_msg,
+                    "admin_notice": admin_msg,
+                    "needs_manual": False,
+                }
+
+            return {
+                "rental": rental,
+                "server": server,
+                "buyer_message": f"Спасибо за заказ! VIP-сервер «{server.name}» ({dur_str}) готовится — продавец сейчас пришлёт ссылку.",
+                "admin_notice": f"⚠️ У сервера <b>{server.name}</b> не указана VIP-ссылка! Заказ <code>#{order_id}</code> ждёт.",
+                "needs_manual": True,
+            }
+
+        # mode in ('friend', 'whitelist'): start waiting for Roblox username in chat
+        rental = self.store.create_vip_rental(
+            order_id=order_id,
+            server_id=server.id,
+            offer_id=offer_id,
+            buyer_name=buyer_name,
+            buyer_chat_id=buyer_chat_id,
+            access_mode=mode,
+            duration_hours=rule.duration_hours,
+            status="waiting_nick",
+        )
+        if rental is None:
+            return None
+
+        dur_str = format_duration_human(rule.duration_hours)
+        twin_hint = ""
+        cookie = self.get_cookie()
+        if mode == "friend" and cookie:
+            me = await self.client.get_authenticated_user(cookie)
+            if me is not None:
+                twin_hint = f"\n👉 Также можете сразу кинуть заявку в друзья аккаунту <b>{me.username}</b> — так бот примет вас мгновенно!"
+
+        plain_twin_hint = twin_hint.replace("<b>", "").replace("</b>", "")
+        buyer_msg = (
+            f"🎮 Спасибо за аренду VIP-сервера «{server.name}» на {dur_str}!\n"
+            f"✏️ Напишите в этот чат ваш точный @username в Roblox (именно логин, не отображаемое имя) — "
+            f"и бот сразу откроет вам доступ и запустит таймер.{plain_twin_hint}"
+            f"{self._bonus_promo_line()}"
+        )
+        admin_msg = (
+            f"🎮 <b>Новая аренда VIP ({mode})</b>\n"
+            f"Сервер: <b>{server.name}</b> · Срок: <b>{dur_str}</b>\n"
+            f"Покупатель: {buyer_name} · Ждём его ник в чате."
+        )
+        return {
+            "rental": rental,
+            "server": server,
+            "buyer_message": buyer_msg,
+            "admin_notice": admin_msg,
+            "needs_manual": False,
+        }
+
+    async def process_buyer_nick_message(
+        self,
+        *,
+        chat_id: str,
+        text: str,
+    ) -> dict[str, Any] | None:
+        """If buyer has a `waiting_nick` rental in this chat, resolve nick and grant access.
+
+        Returns `None` if no rental is waiting for a nickname in `chat_id`.
+        """
+        rental = self.store.get_waiting_nick_rental(chat_id)
+        if rental is None:
+            return None
+        server = self.store.get_vip_server(rental.server_id)
+        if server is None:
+            return None
+
+        user = await self.client.resolve_from_message(text)
+        if user is None:
+            return {
+                "handled": True,
+                "rental": rental,
+                "server": server,
+                "buyer_message": (
+                    "Не нашёл аккаунт Roblox с таким ником 🤔\n"
+                    "Пришлите, пожалуйста, одним словом ваш точный @username в Roblox (как в профиле, без Display Name)."
+                ),
+                "admin_notice": "",
+                "needs_manual": False,
+            }
+
+        now = dt.datetime.now(dt.timezone.utc).timestamp()
+        updated = self.store.update_vip_rental(
+            rental.id,
+            roblox_username=user.username,
+            roblox_user_id=user.user_id,
+        )
+        assert updated is not None
+        res = await self.grant_rental_access(updated, server)
+        dur_str = format_duration_human(updated.duration_hours)
+
+        if res.ok:
+            expires = now + (updated.duration_hours * 3600.0)
+            final_rec = self.store.update_vip_rental(
+                updated.id,
+                status="active",
+                started_at=now,
+                expires_at=expires,
+                last_error="",
+            )
+            link_line = f"\n🔗 Ссылка для входа: {server.invite_link}" if server.invite_link else ""
+            if res.action == "friend_request_sent":
+                extra = "📩 Бот отправил вам заявку в друзья в Roblox — примите её, чтобы зайти на сервер!"
+            elif res.action == "friend_accepted":
+                extra = "✅ Заявка в друзья принята автоматически — можно заходить!"
+            elif res.action == "already_friends":
+                extra = "✅ Вы уже в друзьях — можно сразу заходить на сервер!"
+            else:
+                extra = "✅ Ваш аккаунт добавлен в Whitelist VIP-сервера — можно заходить!"
+
+            buyer_msg = (
+                f"🎮 Ник {user.username} найден!\n"
+                f"{extra}{link_line}\n"
+                f"⏱ Аренда запущена на {dur_str} (до {format_expiry_msk(expires)})."
+                f"{self._bonus_promo_line()}"
+            )
+            admin_msg = (
+                f"✅ <b>Доступ к VIP выдан автоматически!</b>\n"
+                f"Сервер: <b>{server.name}</b> ({dur_str})\n"
+                f"Roblox: <b>{user.username}</b> (<code>{user.user_id}</code>)\n"
+                f"Статус Roblox: {res.detail}"
+            )
+            return {
+                "handled": True,
+                "rental": final_rec,
+                "server": server,
+                "buyer_message": buyer_msg,
+                "admin_notice": admin_msg,
+                "needs_manual": False,
+            }
+
+        # Roblox required CAPTCHA / manual confirmation or missing cookie
+        pending_rec = self.store.update_vip_rental(
+            updated.id,
+            status="pending_manual",
+            last_error=res.detail,
+        )
+        buyer_msg = (
+            f"🎮 Аккаунт {user.username} найден!\n"
+            f"⏳ Продавец получил ваш ник и подтвердит вход на сервер в течение пары минут — таймер пойдёт сразу после выдачи."
+        )
+        profile_url = f"https://www.roblox.com/users/{user.user_id}/profile"
+        admin_msg = (
+            f"🚨 <b>Нужно добавить игрока вручную [VIP_RENTAL#{updated.id}]</b>\n"
+            f"Причина: {res.detail}\n"
+            f"Сервер: <b>{server.name}</b> · Срок: <b>{dur_str}</b>\n"
+            f"Покупатель FunPay: {updated.buyer_name}\n"
+            f"Roblox: <b>{user.username}</b> · <a href=\"{profile_url}\">Открыть профиль Roblox</a>\n\n"
+            f"<i>Добавьте его и нажмите кнопку ниже — бот сам отпишет покупателю и включит таймер!</i>"
+        )
+        return {
+            "handled": True,
+            "rental": pending_rec,
+            "server": server,
+            "buyer_message": buyer_msg,
+            "admin_notice": admin_msg,
+            "needs_manual": True,
+        }
+
+    async def confirm_manual_grant(self, rental_id: int) -> tuple[VipRentalRecord | None, VipServerRecord | None, str]:
+        """Confirm manual Roblox grant from Telegram and start countdown timer."""
+        rental = self.store.get_vip_rental_by_id(rental_id)
+        if rental is None:
+            return None, None, ""
+        server = self.store.get_vip_server(rental.server_id)
+        now = dt.datetime.now(dt.timezone.utc).timestamp()
+        expires = now + (rental.duration_hours * 3600.0)
+        updated = self.store.update_vip_rental(
+            rental.id,
+            status="active",
+            started_at=now,
+            expires_at=expires,
+            last_error="",
+        )
+        dur_str = format_duration_human(rental.duration_hours)
+        srv_name = server.name if server else "VIP"
+        link_line = f"\n🔗 Ссылка: {server.invite_link}" if (server and server.invite_link) else ""
+        buyer_msg = (
+            f"✅ Доступ к VIP-серверу «{srv_name}» открыт!{link_line}\n"
+            f"⏱ Таймер запущен на {dur_str} (до {format_expiry_msk(expires)}). Приятной игры!"
+            f"{self._bonus_promo_line()}"
+        )
+        return updated, server, buyer_msg
+
+    async def process_review_bonus(
+        self,
+        *,
+        order_id: str,
+        rating: int | None,
+    ) -> dict[str, Any] | None:
+        """Grant automatic bonus hours when a verified VIP buyer leaves a 4-5 star review."""
+        bonus_hours = self.get_review_bonus_hours()
+        if bonus_hours <= 0:
+            return None
+        if rating is not None and rating < 4:
+            return None
+
+        rental = self.store.get_vip_rental_by_order(order_id)
+        if rental is None or rental.review_bonus_granted:
+            return None
+        if rental.status == "waiting_nick" or rental.status == "pending_manual":
+            # Still mark bonus on the order by increasing duration before timer starts.
+            updated = self.store.extend_vip_rental(rental.id, bonus_hours, mark_review_bonus=True)
+            return {
+                "rental": updated,
+                "bonus_hours": bonus_hours,
+                "chat_message": (
+                    f"🎁 Спасибо за отзыв! Начислили +{format_duration_human(bonus_hours)} бонусного времени "
+                    f"к вашей аренде VIP!"
+                ),
+            }
+
+        was_revoked = rental.status in {"expired", "revoke_failed"}
+        updated = self.store.extend_vip_rental(rental.id, bonus_hours, mark_review_bonus=True)
+        if updated is None:
+            return None
+
+        server = self.store.get_vip_server(updated.server_id)
+        regrant_ok = True
+        if was_revoked and server is not None and updated.access_mode in {"friend", "whitelist"}:
+            res = await self.grant_rental_access(updated, server)
+            regrant_ok = res.ok
+
+        dur_b = format_duration_human(bonus_hours)
+        exp_str = format_expiry_msk(updated.expires_at)
+        chat_msg = (
+            f"🎁 Спасибо за отзыв! Продлили вашу VIP-аренду ещё на +{dur_b} (новый срок: до {exp_str})."
+        )
+        if was_revoked and not regrant_ok:
+            chat_msg += " Продавец сейчас вернёт доступ на сервер!"
+
+        return {
+            "rental": updated,
+            "server": server,
+            "bonus_hours": bonus_hours,
+            "regrant_needed": was_revoked and not regrant_ok,
+            "chat_message": chat_msg,
+        }
+
+    async def find_due_events(self) -> tuple[list[tuple[VipRentalRecord, VipServerRecord]], list[tuple[VipRentalRecord, VipServerRecord]]]:
+        """Return `(to_remind, to_expire)` active rentals checked against current UTC time."""
+        now = dt.datetime.now(dt.timezone.utc).timestamp()
+        active = self.store.list_vip_rentals(statuses=("active",), limit=200)
+        to_remind: list[tuple[VipRentalRecord, VipServerRecord]] = []
+        to_expire: list[tuple[VipRentalRecord, VipServerRecord]] = []
+        servers_cache = {s.id: s for s in self.store.list_vip_servers()}
+
+        for rental in active:
+            if rental.expires_at is None:
+                continue
+            server = servers_cache.get(rental.server_id)
+            if server is None:
+                continue
+            rem = rental.expires_at - now
+            if rem <= 0:
+                to_expire.append((rental, server))
+                continue
+            lead_sec = 86400.0 if rental.duration_hours >= 72 else 600.0
+            if rental.reminded_at is None and rem <= lead_sec and rental.duration_hours * 3600.0 > lead_sec:
+                to_remind.append((rental, server))
+
+        return to_remind, to_expire

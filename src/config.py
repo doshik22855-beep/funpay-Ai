@@ -52,6 +52,7 @@ class Settings:
     daily_report_hour: int
     shop_knowledge_path: Path
     log_level: str
+    roblox_cookie: str = ""
 
     @property
     def model_chain(self) -> tuple[str, ...]:
@@ -107,6 +108,7 @@ class Settings:
                     )
                 )
             ),
+            roblox_cookie=os.getenv("ROBLOX_COOKIE", "").strip(),
             telegram_bot_token=(
                 os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
                 or os.getenv("BOT_TOKEN", "").strip()

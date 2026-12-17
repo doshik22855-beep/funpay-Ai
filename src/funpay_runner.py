@@ -31,6 +31,7 @@ from src.bridge import (
 )
 from src.config import Settings
 from src.image_utils import MAX_IMAGE_BYTES, bytes_to_data_url
+from src.roblox_vip import RobloxVipService, format_duration_human
 from src.shop_sync import (
     LOTS_LAST_WATCH_SETTING_KEY,
     fetch_offer_details_summary,
@@ -121,6 +122,7 @@ class FunPayBotRunner:
         self.settings = settings
         self.assistant = assistant
         self.bridge = bridge
+        self.vip = bridge.vip if bridge is not None else RobloxVipService(settings, assistant.store)
         self._batches: dict[str, _PendingBatch] = {}
         self._chat_locks: dict[str, asyncio.Lock] = {}
         self._last_sender_by_chat: dict[str, tuple[int | None, str]] = {}
@@ -453,10 +455,12 @@ class FunPayBotRunner:
                 )
 
             custom_post_msg = ""
+            matched_offer_id: int | None = None
             if self.bridge and title:
                 matched = self.bridge.find_offer_by_title(title, sub_id=order_sub_id)
                 if matched:
                     oid = int(matched["offer_id"])
+                    matched_offer_id = oid
                     sid = int(matched["sub_id"])
                     custom_post_msg = self.bridge.get_lot_post_message(oid)
                     if matched.get("auto_delivery"):
@@ -467,6 +471,34 @@ class FunPayBotRunner:
                                 await self.bridge.notify_low_stock([stock_info])
                         except Exception:
                             pass
+
+            vip_sale_res = None
+            if order_id and order_chat_id is not None:
+                vip_sale_res = await self.vip.handle_new_sale(
+                    order_id=order_id,
+                    offer_id=matched_offer_id,
+                    buyer_name=buyer_name,
+                    buyer_chat_id=str(order_chat_id),
+                    offer_title=title,
+                )
+            if vip_sale_res is not None:
+                self.assistant.store.set_setting(f"greeted_order_{order_id}", "1")
+                bmsg = sanitize_for_funpay(vip_sale_res["buyer_message"])
+                if bmsg:
+                    if self.settings.dry_run:
+                        logger.info("[DRY_RUN] VIP sale msg to %s:\n%s", order_chat_id, bmsg)
+                    else:
+                        try:
+                            await bot.send_message(chat_id=order_chat_id, text=bmsg)
+                        except Exception as exc:
+                            logger.warning("Failed to send VIP sale message to %s: %s", order_chat_id, exc)
+                if self.bridge and vip_sale_res.get("admin_notice"):
+                    await self.bridge.notify_vip_event(
+                        vip_sale_res["admin_notice"],
+                        rental=vip_sale_res.get("rental"),
+                        show_manual_confirm=bool(vip_sale_res.get("needs_manual")),
+                    )
+                return
 
             if (
                 order_id
@@ -555,6 +587,37 @@ class FunPayBotRunner:
                     review_text=review_text,
                     ai_reply=ai_reply_sent,
                 )
+
+            vip_bonus = await self.vip.process_review_bonus(order_id=order_id, rating=rating)
+            if vip_bonus is not None:
+                b_rental = vip_bonus.get("rental")
+                order_chat_id = (
+                    getattr(getattr(order_page, "chat", None), "id", None)
+                    or (b_rental.buyer_chat_id if b_rental else None)
+                )
+                chat_msg = sanitize_for_funpay(vip_bonus.get("chat_message", ""))
+                if order_chat_id and chat_msg:
+                    if self.settings.dry_run:
+                        logger.info("[DRY_RUN] VIP review bonus msg to %s:\n%s", order_chat_id, chat_msg)
+                    else:
+                        try:
+                            cid: int | str = int(order_chat_id) if str(order_chat_id).isdigit() else str(order_chat_id)
+                            await bot.send_message(chat_id=cid, text=chat_msg)
+                        except Exception as exc:
+                            logger.warning("Failed to send VIP review bonus chat message: %s", exc)
+                if self.bridge and b_rental is not None:
+                    b_hrs = format_duration_human(float(vip_bonus.get("bonus_hours", 1.0)))
+                    notice = (
+                        f"🎁 <b>Бонус за отзыв начислен!</b> (+{b_hrs})\n"
+                        f"Заказ: <code>#{order_id}</code> · Roblox: <b>{b_rental.roblox_username or 'по ссылке'}</b>"
+                    )
+                    if vip_bonus.get("regrant_needed"):
+                        notice += "\n⚠️ Аренда уже истекла — добавьте игрока обратно в Roblox и подтвердите!"
+                    await self.bridge.notify_vip_event(
+                        notice,
+                        rental=b_rental,
+                        show_manual_confirm=bool(vip_bonus.get("regrant_needed")),
+                    )
         except Exception as exc:
             logger.debug("Could not process NewReviewEvent: %s", exc)
 
@@ -601,6 +664,53 @@ class FunPayBotRunner:
 
             paused = bool(self.bridge and self.bridge.paused)
             takeover_rem = get_chat_takeover_remaining(self.assistant.store, chat_key)
+
+            if takeover_rem <= 0 and combined_text:
+                vip_nick_res = await self.vip.process_buyer_nick_message(
+                    chat_id=chat_key,
+                    text=combined_text,
+                )
+                if vip_nick_res is not None:
+                    self.assistant.store.upsert_buyer(
+                        buyer_key,
+                        username=buyer_name,
+                        user_id=batch.sender_id,
+                        chat_id=chat_key,
+                    )
+                    self.assistant.store.add_message(
+                        buyer_key=buyer_key,
+                        chat_id=chat_key,
+                        role="user",
+                        text=combined_text,
+                        sender_name=buyer_name,
+                        funpay_msg_id=msg_ids[0] if msg_ids else None,
+                    )
+                    reply_body = sanitize_for_funpay(vip_nick_res.get("buyer_message", ""))
+                    if reply_body:
+                        if self.settings.dry_run:
+                            logger.info("[DRY_RUN] VIP nick reply to %s:\n%s", buyer_name, reply_body)
+                        else:
+                            try:
+                                sent = await bot.send_message(chat_id=batch.chat_id, text=reply_body)
+                                if sent is not None:
+                                    self._last_sender_by_chat[chat_key] = (bot.userid, bot.username or "")
+                            except Exception as exc:
+                                logger.warning("Failed to send VIP nick reply to %s: %s", chat_key, exc)
+                        self.assistant.store.add_message(
+                            buyer_key=buyer_key,
+                            chat_id=chat_key,
+                            role="assistant",
+                            sender_name=self.settings.funpay_reply_prefix,
+                            text=reply_body,
+                        )
+                    if self.bridge and vip_nick_res.get("admin_notice"):
+                        await self.bridge.notify_vip_event(
+                            vip_nick_res["admin_notice"],
+                            rental=vip_nick_res.get("rental"),
+                            show_manual_confirm=bool(vip_nick_res.get("needs_manual")),
+                        )
+                    return
+
             if paused or takeover_rem > 0:
                 self.assistant.store.upsert_buyer(
                     buyer_key,
@@ -834,6 +944,66 @@ class FunPayBotRunner:
                                 await self.bridge.check_and_notify_low_stock(threshold=2)
                         except Exception as exc:
                             logger.debug("Lots watch tick failed: %s", exc)
+
+                try:
+                    to_remind, to_expire = await self.vip.find_due_events()
+                    for rental, server in to_remind:
+                        self.assistant.store.update_vip_rental(rental.id, reminded_at=time.time())
+                        if rental.buyer_chat_id:
+                            bonus_h = self.vip.get_review_bonus_hours()
+                            rem_hint = ""
+                            if not rental.review_bonus_granted and bonus_h > 0:
+                                rem_hint = f"\n🎁 Кстати, за честный отзыв бот ещё может накинуть +{format_duration_human(bonus_h)}!"
+                            msg = (
+                                f"⏳ Напоминание: ваша аренда VIP-сервера «{server.name}» скоро заканчивается! "
+                                f"Если хотите продлить — оформите новый заказ.{rem_hint}"
+                            )
+                            if self.bridge:
+                                await self.bridge.send_funpay_bot_message(rental.buyer_chat_id, msg)
+                            elif not self.settings.dry_run:
+                                cid = int(rental.buyer_chat_id) if rental.buyer_chat_id.isdigit() else rental.buyer_chat_id
+                                await bot.send_message(chat_id=cid, text=sanitize_for_funpay(msg))
+
+                    for rental, server in to_expire:
+                        res = await self.vip.revoke_rental_access(rental, server)
+                        if res.ok:
+                            updated = self.assistant.store.update_vip_rental(rental.id, status="expired", last_error="")
+                            if rental.buyer_chat_id:
+                                end_msg = f"⏱ Время аренды VIP-сервера «{server.name}» закончилось, доступ закрыт. Будем рады видеть снова!"
+                                if self.bridge:
+                                    await self.bridge.send_funpay_bot_message(rental.buyer_chat_id, end_msg)
+                                elif not self.settings.dry_run:
+                                    cid = int(rental.buyer_chat_id) if rental.buyer_chat_id.isdigit() else rental.buyer_chat_id
+                                    await bot.send_message(chat_id=cid, text=sanitize_for_funpay(end_msg))
+                            if self.bridge and self.bridge.notify_enabled:
+                                extra = f"\n🔄 Новая ссылка: <code>{res.new_invite_link}</code>" if res.new_invite_link else ""
+                                await self.bridge.notify_vip_event(
+                                    f"⏹ <b>VIP-аренда завершена</b>\n"
+                                    f"Сервер: <b>{server.name}</b> · Игрок: <b>{rental.roblox_username or rental.buyer_name}</b>\n"
+                                    f"Итог: {res.detail}{extra}",
+                                    rental=updated,
+                                )
+                        else:
+                            failed = self.assistant.store.update_vip_rental(
+                                rental.id,
+                                status="revoke_failed",
+                                last_error=res.detail,
+                            )
+                            if self.bridge:
+                                prof = (
+                                    f"\n<a href=\"https://www.roblox.com/users/{rental.roblox_user_id}/profile\">Профиль Roblox</a>"
+                                    if rental.roblox_user_id
+                                    else ""
+                                )
+                                await self.bridge.notify_vip_event(
+                                    f"⚠️ <b>Не удалось автоматически убрать игрока [VIP_RENTAL#{rental.id}]</b>\n"
+                                    f"Причина: {res.detail}\n"
+                                    f"Сервер: <b>{server.name}</b> · Игрок: <b>{rental.roblox_username or rental.buyer_name}</b>{prof}",
+                                    rental=failed,
+                                    show_revoke_retry=True,
+                                )
+                except Exception as exc:
+                    logger.debug("VIP rental monitor tick failed: %s", exc)
 
         monitor_task = asyncio.create_task(_smart_monitor_loop())
 

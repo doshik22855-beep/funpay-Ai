@@ -29,6 +29,8 @@ from src.assistant import FunPayAIAssistant
 from src.bridge import QUICK_TEMPLATES
 from src.config import Settings
 from src.image_utils import bytes_to_data_url
+from src.roblox_vip import format_duration_human, format_remaining_human
+from src.shop_sync import load_lots_index
 
 if TYPE_CHECKING:
     from src.bridge import FunPayTelegramBridge
@@ -37,6 +39,9 @@ logger = logging.getLogger(__name__)
 _FP_CHAT_TAG_RE = re.compile(r"\[FP#([^\]]+)\]")
 _STOCK_ADD_TAG_RE = re.compile(r"\[STOCK_ADD#(\d+)#(\d+)\]")
 _LOT_POSTMSG_TAG_RE = re.compile(r"\[LOT_POSTMSG#(\d+)#(\d+)\]")
+_VIP_COOKIE_TAG_RE = re.compile(r"\[VIP_COOKIE\]")
+_VIP_ADD_SERVER_TAG_RE = re.compile(r"\[VIP_ADD_SERVER\]")
+_VIP_EDIT_LINK_TAG_RE = re.compile(r"\[VIP_EDIT_LINK#(\d+)\]")
 
 MODE_INFO: dict[str, tuple[str, str]] = {
     "gpt": (
@@ -181,7 +186,11 @@ class TelegramAssistantBot:
             inline_keyboard=[
                 [
                     InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
+                    InlineKeyboardButton(text="🎮 VIP Roblox", callback_data="vip:home"),
+                ],
+                [
                     InlineKeyboardButton(text="📦 Лоты и таймер", callback_data="nav:lots"),
+                    InlineKeyboardButton(text="📦 Склад выдачи", callback_data="stock:list:0"),
                 ],
                 [
                     InlineKeyboardButton(text="🎭 Режимы ИИ", callback_data="nav:mode"),
@@ -341,17 +350,20 @@ class TelegramAssistantBot:
                 ],
                 [
                     InlineKeyboardButton(text="📦 Склад автовыдачи", callback_data="stock:list:0"),
+                    InlineKeyboardButton(text="🎮 VIP Roblox", callback_data="vip:home"),
+                ],
+                [
                     InlineKeyboardButton(text="⏱ Лоты и таймер", callback_data="nav:lots"),
-                ],
-                [
                     InlineKeyboardButton(text="⚡ Заказы и отзывы", callback_data="fp:auto_menu"),
-                    InlineKeyboardButton(text="📜 Правила ИИ", callback_data="nav:rules"),
                 ],
                 [
+                    InlineKeyboardButton(text="📜 Правила ИИ", callback_data="nav:rules"),
                     InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="nav:report"),
-                    InlineKeyboardButton(text="👥 Клиенты FunPay", callback_data="fp:memories"),
                 ],
-                [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home")],
+                [
+                    InlineKeyboardButton(text="👥 Клиенты FunPay", callback_data="fp:memories"),
+                    InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home"),
+                ],
             ]
         )
 
@@ -523,6 +535,332 @@ class TelegramAssistantBot:
             await message.answer("🔒 Доступ только для владельца (/admin).")
             return
         text, kb = self._render_stock_list(0)
+        await message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+    # ------------------------------------------------------------------
+    # Roblox VIP Auto-Rent Panel (/vip)
+    # ------------------------------------------------------------------
+
+    def _render_vip_home(self, twin_line: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
+        assert self.bridge is not None
+        vip = self.bridge.vip
+        servers = self.assistant.store.list_vip_servers()
+        rules = self.assistant.store.list_vip_offer_rules()
+        active_rentals = self.assistant.store.list_vip_rentals(
+            statuses=("active", "waiting_nick", "pending_manual", "revoke_failed"),
+            limit=200,
+        )
+        cookie_set = bool(vip.get_cookie())
+        cookie_txt = twin_line or ("🟢 Cookie подключён" if cookie_set else "⚪ Cookie не задан (работают ссылки / ручной режим)")
+        bonus_h = vip.get_review_bonus_hours()
+        bonus_txt = f"🎁 +{format_duration_human(bonus_h)} за отзыв" if bonus_h > 0 else "⏹ Бонус за отзыв ВЫКЛ"
+        rot_txt = "🔄 Сброс часовых ссылок: ВКЛ" if vip.get_auto_rotate_hourly_links() else "🔄 Сброс часовых ссылок: ВЫКЛ"
+
+        text = (
+            "🎮 <b>VIP-серверы Roblox — Авто-аренда</b>\n\n"
+            "<blockquote>"
+            f"🍪 <b>Аккаунт Roblox:</b> {cookie_txt}\n"
+            f"🖥 <b>Серверов:</b> {len(servers)} · <b>Привязано лотов:</b> {len(rules)}\n"
+            f"👥 <b>Активных / ждут выдачу:</b> {len(active_rentals)}\n"
+            f"🎁 <b>Бонус за честный отзыв:</b> {bonus_txt}"
+            "</blockquote>\n\n"
+            "<i>Добавьте VIP-сервер, привяжите к нему лоты FunPay (на 1ч, 24ч, 30д) — и бот сам будет выдавать доступ, следить за таймерами и накидывать +1ч за отзыв!</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text=f"🖥 Серверы ({len(servers)})", callback_data="vip:servers"),
+                    InlineKeyboardButton(text=f"🔗 Лоты ({len(rules)})", callback_data="vip:rules"),
+                ],
+                [
+                    InlineKeyboardButton(text=f"👥 Арендаторы ({len(active_rentals)})", callback_data="vip:rentals:active"),
+                ],
+                [
+                    InlineKeyboardButton(text=bonus_txt, callback_data="vip:toggle_bonus"),
+                    InlineKeyboardButton(text=rot_txt, callback_data="vip:toggle_rotate"),
+                ],
+                [
+                    InlineKeyboardButton(text="🍪 Подключить Roblox Cookie", callback_data="vip:cookie_prompt"),
+                    InlineKeyboardButton(text="🔍 Импорт серверов", callback_data="vip:discover"),
+                ],
+                [
+                    InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
+                    InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
+                ],
+            ]
+        )
+        return text, kb
+
+    def _render_vip_servers(self) -> tuple[str, InlineKeyboardMarkup]:
+        servers = self.assistant.store.list_vip_servers()
+        mode_labels = {"link": "🔗 ссылка", "friend": "🤝 друзья", "whitelist": "🛡 whitelist"}
+        lines = ["🖥 <b>Ваши VIP-серверы Roblox</b>\n"]
+        rows: list[list[InlineKeyboardButton]] = []
+        if not servers:
+            lines.append("<i>Пока нет ни одного сервера. Нажмите «➕ Добавить сервер» или «🔍 Импорт из Roblox».</i>")
+        else:
+            for srv in servers:
+                active_cnt = self.assistant.store.count_active_vip_rentals(srv.id)
+                m_lbl = mode_labels.get(srv.access_mode, srv.access_mode)
+                link_mark = "🔗" if srv.invite_link else "⚠️ нет ссылки"
+                lines.append(f"• <b>{html.escape(srv.name)}</b> ({m_lbl}) · занято: <b>{active_cnt}</b> · {link_mark}")
+                rows.append([
+                    InlineKeyboardButton(
+                        text=f"⚙️ {srv.name[:24]} ({m_lbl})",
+                        callback_data=f"vip:srv:{srv.id}",
+                    )
+                ])
+        rows.append([
+            InlineKeyboardButton(text="➕ Добавить сервер", callback_data="vip:add_srv_prompt"),
+            InlineKeyboardButton(text="🔍 Импорт из Roblox", callback_data="vip:discover"),
+        ])
+        rows.append([
+            InlineKeyboardButton(text="⬅️ К VIP-панели", callback_data="vip:home"),
+        ])
+        return "\n".join(lines)[:4000], InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _render_vip_server_detail(self, server_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        srv = self.assistant.store.get_vip_server(server_id)
+        if srv is None:
+            return "❌ Сервер не найден.", InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ К серверам", callback_data="vip:servers")]]
+            )
+        mode_labels = {
+            "link": "🔗 Выдача VIP-ссылки (30 дн / общий доступ)",
+            "friend": "🤝 Добавление в друзья (почасовая)",
+            "whitelist": "🛡 Whitelist по нику (если указан VIP Server ID)",
+        }
+        link_txt = html.escape(srv.invite_link) if srv.invite_link else "<i>не задана</i>"
+        rid_txt = str(srv.vip_server_id) if srv.vip_server_id else "<i>не указан</i>"
+        text = (
+            f"🖥 <b>{html.escape(srv.name)}</b>\n\n"
+            "<blockquote>"
+            f"⚙️ <b>Режим по умолчанию:</b> {mode_labels.get(srv.access_mode, srv.access_mode)}\n"
+            f"🆔 <b>Roblox Server ID:</b> <code>{rid_txt}</code>\n"
+            f"🔗 <b>Ссылка:</b> {link_txt}"
+            "</blockquote>\n\n"
+            "<i>Нажмите на режим ниже, чтобы переключить способ выдачи по умолчанию:</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text=("✅ " if srv.access_mode == "link" else "") + "🔗 Ссылка",
+                        callback_data=f"vip:srv_mode:{srv.id}:link",
+                    ),
+                    InlineKeyboardButton(
+                        text=("✅ " if srv.access_mode == "friend" else "") + "🤝 Друзья",
+                        callback_data=f"vip:srv_mode:{srv.id}:friend",
+                    ),
+                    InlineKeyboardButton(
+                        text=("✅ " if srv.access_mode == "whitelist" else "") + "🛡 Whitelist",
+                        callback_data=f"vip:srv_mode:{srv.id}:whitelist",
+                    ),
+                ],
+                [InlineKeyboardButton(text="🔗 Изменить VIP-ссылку / ID", callback_data=f"vip:edit_link:{srv.id}")],
+                [InlineKeyboardButton(text="🗑 Удалить сервер", callback_data=f"vip:del_srv:{srv.id}")],
+                [InlineKeyboardButton(text="⬅️ К серверам", callback_data="vip:servers")],
+            ]
+        )
+        return text, kb
+
+    def _render_vip_rules(self) -> tuple[str, InlineKeyboardMarkup]:
+        rules = self.assistant.store.list_vip_offer_rules()
+        servers = {s.id: s for s in self.assistant.store.list_vip_servers()}
+        lines = ["🔗 <b>Лоты FunPay, привязанные к VIP-аренде</b>\n"]
+        rows: list[list[InlineKeyboardButton]] = []
+        if not rules:
+            lines.append("<i>Пока ни один лот не привязан. Нажмите «➕ Привязать лот FunPay»!</i>")
+        else:
+            for r in rules:
+                srv = servers.get(r.server_id)
+                srv_name = srv.name if srv else f"#{r.server_id}"
+                mode = r.access_mode or (srv.access_mode if srv else "link")
+                dur = format_duration_human(r.duration_hours)
+                title = html.escape((r.offer_title or f"Лот #{r.offer_id}")[:36])
+                lines.append(f"• <b>{title}</b> → <b>{html.escape(srv_name)}</b> · <b>{dur}</b> ({mode})")
+                rows.append([
+                    InlineKeyboardButton(
+                        text=f"❌ Отвязать: {title[:22]} ({dur})",
+                        callback_data=f"vip:rule_del:{r.offer_id}",
+                    )
+                ])
+        rows.append([InlineKeyboardButton(text="➕ Привязать лот FunPay", callback_data="vip:bind_list:0")])
+        rows.append([InlineKeyboardButton(text="⬅️ К VIP-панели", callback_data="vip:home")])
+        return "\n".join(lines)[:4000], InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _render_vip_bind_list(self, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+        items = load_lots_index(self.assistant.store)
+        if not items:
+            return (
+                "📦 Список лотов FunPay пока пуст — сначала откройте «📦 Лоты и таймер» → «🔄 Изучить сейчас».",
+                InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="vip:rules")]]),
+            )
+        # Prioritize Roblox / VIP offers first
+        sorted_items = sorted(
+            items,
+            key=lambda x: (0 if ("vip" in str(x.get("title", "")).lower() or "вип" in str(x.get("title", "")).lower() or "blox" in str(x.get("sub_name", "")).lower() or "roblox" in str(x.get("sub_name", "")).lower()) else 1, -int(x.get("offer_id", 0))),
+        )
+        per_page = 8
+        total_pages = max(1, (len(sorted_items) + per_page - 1) // per_page)
+        page = max(0, min(page, total_pages - 1))
+        chunk = sorted_items[page * per_page : (page + 1) * per_page]
+        bound_ids = {r.offer_id for r in self.assistant.store.list_vip_offer_rules()}
+
+        rows: list[list[InlineKeyboardButton]] = []
+        for it in chunk:
+            oid = int(it["offer_id"])
+            mark = "✅ " if oid in bound_ids else "🎮 "
+            title = str(it.get("title") or f"Лот #{oid}")[:30]
+            price = str(it.get("price") or "")
+            rows.append([
+                InlineKeyboardButton(text=f"{mark}{title} ({price})", callback_data=f"vip:pick_offer:{oid}")
+            ])
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="◀️", callback_data=f"vip:bind_list:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="vip:noop"))
+        if page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton(text="▶️", callback_data=f"vip:bind_list:{page + 1}"))
+        rows.append(nav_row)
+        rows.append([InlineKeyboardButton(text="⬅️ К привязанным лотам", callback_data="vip:rules")])
+        return "🔗 <b>Выберите лот FunPay для привязки к VIP-серверу:</b>", InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _render_vip_pick_server(self, offer_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        servers = self.assistant.store.list_vip_servers()
+        if not servers:
+            return (
+                "⚠️ Сначала добавьте хотя бы 1 VIP-сервер!",
+                InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="➕ Добавить сервер", callback_data="vip:add_srv_prompt")],
+                    [InlineKeyboardButton(text="⬅️ Назад", callback_data="vip:bind_list:0")],
+                ]),
+            )
+        rows = [
+            [InlineKeyboardButton(text=f"🖥 {srv.name}", callback_data=f"vip:pick_srv:{offer_id}:{srv.id}")]
+            for srv in servers
+        ]
+        rows.append([InlineKeyboardButton(text="⬅️ К выбору лота", callback_data="vip:bind_list:0")])
+        return f"🖥 <b>К какому VIP-серверу привязать лот #{offer_id}?</b>", InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _render_vip_pick_duration(self, offer_id: int, server_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        presets = [
+            ("⏱ 1 час", "1"),
+            ("⏱ 3 часа", "3"),
+            ("⏱ 6 часов", "6"),
+            ("⏱ 12 часов", "12"),
+            ("📅 24 часа (1 день)", "24"),
+            ("📅 7 дней", "168"),
+            ("📅 30 дней (месяц)", "720"),
+        ]
+        rows: list[list[InlineKeyboardButton]] = []
+        for i in range(0, len(presets), 2):
+            pair = presets[i : i + 2]
+            rows.append([
+                InlineKeyboardButton(text=lbl, callback_data=f"vip:pick_dur:{offer_id}:{server_id}:{hrs}")
+                for lbl, hrs in pair
+            ])
+        rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vip:pick_offer:{offer_id}")])
+        return "⏱ <b>Выберите срок аренды для этого лота:</b>", InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _render_vip_pick_mode(self, offer_id: int, server_id: int, hours: str) -> tuple[str, InlineKeyboardMarkup]:
+        rows = [
+            [InlineKeyboardButton(text="🔗 Авто-ссылка сразу (30 дн / общий)", callback_data=f"vip:bind_save:{offer_id}:{server_id}:{hours}:link")],
+            [InlineKeyboardButton(text="🤝 Друзья по нику (почасовая + кик)", callback_data=f"vip:bind_save:{offer_id}:{server_id}:{hours}:friend")],
+            [InlineKeyboardButton(text="🛡 Whitelist по нику (если есть Server ID)", callback_data=f"vip:bind_save:{offer_id}:{server_id}:{hours}:whitelist")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vip:pick_srv:{offer_id}:{server_id}")],
+        ]
+        return "⚙️ <b>Как бот должен выдавать доступ при покупке этого лота?</b>", InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _render_vip_rentals(self, mode: str = "active") -> tuple[str, InlineKeyboardMarkup]:
+        if mode == "all":
+            rentals = self.assistant.store.list_vip_rentals(limit=12)
+            title = "👥 <b>Последние аренды VIP (все статусы)</b>"
+        else:
+            rentals = self.assistant.store.list_vip_rentals(
+                statuses=("active", "waiting_nick", "pending_manual", "revoke_failed"),
+                limit=15,
+            )
+            title = "👥 <b>Активные арендаторы VIP</b>"
+
+        servers = {s.id: s for s in self.assistant.store.list_vip_servers()}
+        status_emoji = {
+            "active": "🟢",
+            "waiting_nick": "✏️",
+            "pending_manual": "🚨",
+            "expired": "⏹",
+            "revoke_failed": "⚠️",
+            "revoked": "⛔",
+        }
+        lines = [title + "\n"]
+        rows: list[list[InlineKeyboardButton]] = []
+        if not rentals:
+            lines.append("<i>Список пока пуст.</i>")
+        else:
+            for r in rentals:
+                srv = servers.get(r.server_id)
+                srv_name = srv.name if srv else f"#{r.server_id}"
+                nick = r.roblox_username or r.buyer_name
+                rem = format_remaining_human(r.expires_at) if r.status == "active" else r.status
+                bon = " 🎁" if r.review_bonus_granted else ""
+                em = status_emoji.get(r.status, "•")
+                lines.append(f"{em} <b>{html.escape(nick)}</b> · {html.escape(srv_name)} · <code>{rem}</code>{bon}")
+                rows.append([
+                    InlineKeyboardButton(
+                        text=f"{em} {nick[:18]} ({rem})",
+                        callback_data=f"vip:rview:{r.id}",
+                    )
+                ])
+        rows.append([
+            InlineKeyboardButton(
+                text="📜 Все (вкл. завершённые)" if mode != "all" else "🟢 Только активные",
+                callback_data="vip:rentals:all" if mode != "all" else "vip:rentals:active",
+            ),
+            InlineKeyboardButton(text="⬅️ VIP-панель", callback_data="vip:home"),
+        ])
+        return "\n".join(lines)[:4000], InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def _render_vip_rental_detail(self, rental_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        r = self.assistant.store.get_vip_rental_by_id(rental_id)
+        if r is None:
+            return "❌ Аренда не найдена.", InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ К списку", callback_data="vip:rentals:active")]]
+            )
+        srv = self.assistant.store.get_vip_server(r.server_id)
+        srv_name = srv.name if srv else f"#{r.server_id}"
+        rem = format_remaining_human(r.expires_at)
+        err_line = f"\n⚠️ <b>Ошибка:</b> {html.escape(r.last_error)}" if r.last_error else ""
+        text = (
+            f"👤 <b>Аренда #{r.id}</b> · Заказ <code>#{html.escape(r.order_id)}</code>\n\n"
+            "<blockquote>"
+            f"🖥 <b>Сервер:</b> {html.escape(srv_name)} ({r.access_mode})\n"
+            f"🛒 <b>Покупатель FunPay:</b> {html.escape(r.buyer_name)}\n"
+            f"🎮 <b>Roblox:</b> {html.escape(r.roblox_username or 'ждём ник')}\n"
+            f"⏱ <b>Срок / Осталось:</b> {format_duration_human(r.duration_hours)} / <b>{rem}</b>\n"
+            f"📊 <b>Статус:</b> <code>{r.status}</code> · Бонус за отзыв: {'✅' if r.review_bonus_granted else '—'}"
+            f"{err_line}"
+            "</blockquote>"
+        )
+        rows: list[list[InlineKeyboardButton]] = []
+        if r.status in {"waiting_nick", "pending_manual"}:
+            rows.append([InlineKeyboardButton(text="✅ Подтвердить выдачу и старт", callback_data=f"vip:confirm:{r.id}")])
+        rows.append([
+            InlineKeyboardButton(text="⏱ +1 час", callback_data=f"vip:ext:{r.id}:1"),
+            InlineKeyboardButton(text="📅 +24 часа", callback_data=f"vip:ext:{r.id}:24"),
+        ])
+        rows.append([
+            InlineKeyboardButton(text="⛔ Кикнуть / завершить", callback_data=f"vip:revoke:{r.id}"),
+            InlineKeyboardButton(text="⬅️ К арендаторам", callback_data="vip:rentals:active"),
+        ])
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+    async def cmd_vip(self, message: Message) -> None:
+        if not message.from_user:
+            return
+        if not self.bridge or not self.bridge.is_admin(message.from_user.id):
+            await message.answer("🔒 Доступ только для владельца (/admin).")
+            return
+        text, kb = self._render_vip_home()
         await message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
 
     def _format_fp_text(self) -> str:
@@ -1380,6 +1718,258 @@ class TelegramAssistantBot:
                 await callback.answer()
                 return
 
+        if data.startswith("vip"):
+            if not self.bridge:
+                await callback.answer("FunPay-модуль сейчас не запущен", show_alert=True)
+                return
+            if not self.bridge.is_admin(uid):
+                await callback.answer("Только для владельца (/admin)", show_alert=True)
+                return
+            vip = self.bridge.vip
+
+            if data == "vip:noop":
+                await callback.answer()
+                return
+            if data == "vip:home":
+                cookie = vip.get_cookie()
+                twin_line = None
+                if cookie:
+                    me = await vip.client.get_authenticated_user(cookie)
+                    twin_line = f"🟢 @{html.escape(me.username)} (id={me.user_id})" if me else "🔴 Cookie устарел — обновите!"
+                text, kb = self._render_vip_home(twin_line=twin_line)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data == "vip:toggle_bonus":
+                cur = vip.get_review_bonus_hours()
+                nxt = 2.0 if cur == 1.0 else (0.0 if cur >= 2.0 else 1.0)
+                vip.set_review_bonus_hours(nxt)
+                text, kb = self._render_vip_home()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer(f"Бонус за отзыв: +{format_duration_human(nxt)}" if nxt > 0 else "Бонус за отзыв ВЫКЛ")
+                return
+            if data == "vip:toggle_rotate":
+                new_val = not vip.get_auto_rotate_hourly_links()
+                vip.set_auto_rotate_hourly_links(new_val)
+                text, kb = self._render_vip_home()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer("Авто-сброс часовых ссылок ВКЛ" if new_val else "Авто-сброс ссылок ВЫКЛ")
+                return
+            if data == "vip:cookie_prompt":
+                back_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="vip:home")]])
+                await self._safe_edit(
+                    callback,
+                    "🍪 <b>Подключение Roblox (твинк-аккаунта)</b> <code>[VIP_COOKIE]</code>\n\n"
+                    "<blockquote>Сделайте <b>Reply (Ответить)</b> на это сообщение вашим <code>.ROBLOSECURITY</code> cookie "
+                    "(желательно от <b>отдельного твинка</b> под VIP-сервера).\n"
+                    "Чтобы удалить cookie — ответьте словом <code>удалить</code>.</blockquote>\n"
+                    "⚠️ Сообщение после сохранения лучше удалить из чата Telegram ради безопасности.",
+                    back_kb,
+                )
+                await callback.answer()
+                return
+            if data == "vip:discover":
+                cookie = vip.get_cookie()
+                if not cookie:
+                    await callback.answer("Сначала подключите .ROBLOSECURITY cookie!", show_alert=True)
+                    return
+                found = await vip.client.list_my_private_servers(cookie)
+                if not found:
+                    await callback.answer("Не найдено активных VIP-серверов на этом аккаунте.", show_alert=True)
+                    return
+                imported = 0
+                for item in found:
+                    existing = self.assistant.store.get_vip_server_by_roblox_id(item.vip_server_id)
+                    if existing is None:
+                        self.assistant.store.create_or_update_vip_server(
+                            name=item.name,
+                            invite_link=item.invite_link,
+                            vip_server_id=item.vip_server_id,
+                            universe_id=item.universe_id,
+                            access_mode="whitelist",
+                        )
+                        imported += 1
+                    elif item.invite_link and not existing.invite_link:
+                        self.assistant.store.create_or_update_vip_server(
+                            server_id=existing.id,
+                            name=existing.name,
+                            invite_link=item.invite_link,
+                            vip_server_id=existing.vip_server_id,
+                            universe_id=existing.universe_id,
+                            access_mode=existing.access_mode,
+                        )
+                text, kb = self._render_vip_servers()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer(f"Найдено: {len(found)}, добавлено новых: {imported}", show_alert=True)
+                return
+            if data == "vip:servers":
+                text, kb = self._render_vip_servers()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data == "vip:add_srv_prompt":
+                back_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К серверам", callback_data="vip:servers")]])
+                await self._safe_edit(
+                    callback,
+                    "➕ <b>Добавление VIP-сервера Roblox</b> <code>[VIP_ADD_SERVER]</code>\n\n"
+                    "<blockquote>Сделайте <b>Reply (Ответить)</b> на это сообщение в формате:\n"
+                    "<code>Название | https://www.roblox.com/share?code=...</code>\n\n"
+                    "Можно также дописать режим и Roblox VIP Server ID:\n"
+                    "<code>Blox Fruits | https://www.roblox.com/share?code=... | friend | 12345678</code></blockquote>",
+                    back_kb,
+                )
+                await callback.answer()
+                return
+            if data.startswith("vip:srv:"):
+                sid = int(data.split(":", 2)[2])
+                text, kb = self._render_vip_server_detail(sid)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data.startswith("vip:srv_mode:"):
+                _, _, sid_s, new_mode = data.split(":", 3)
+                sid = int(sid_s)
+                srv = self.assistant.store.get_vip_server(sid)
+                if srv is not None:
+                    self.assistant.store.create_or_update_vip_server(
+                        server_id=srv.id,
+                        name=srv.name,
+                        invite_link=srv.invite_link,
+                        vip_server_id=srv.vip_server_id,
+                        universe_id=srv.universe_id,
+                        access_mode=new_mode,
+                        max_slots=srv.max_slots,
+                        notes=srv.notes,
+                    )
+                text, kb = self._render_vip_server_detail(sid)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer(f"Режим изменён на {new_mode}")
+                return
+            if data.startswith("vip:edit_link:"):
+                sid = int(data.split(":", 2)[2])
+                back_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vip:srv:{sid}")]])
+                await self._safe_edit(
+                    callback,
+                    f"🔗 <b>Обновить ссылку / ID сервера</b> <code>[VIP_EDIT_LINK#{sid}]</code>\n\n"
+                    "<blockquote>Сделайте <b>Reply (Ответить)</b> на это сообщение новой VIP-ссылкой "
+                    "(или <code>ссылка | vip_server_id</code>).</blockquote>",
+                    back_kb,
+                )
+                await callback.answer()
+                return
+            if data.startswith("vip:del_srv:"):
+                sid = int(data.split(":", 2)[2])
+                self.assistant.store.delete_vip_server(sid)
+                text, kb = self._render_vip_servers()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer("Сервер удалён")
+                return
+            if data == "vip:rules":
+                text, kb = self._render_vip_rules()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data.startswith("vip:rule_del:"):
+                oid = int(data.split(":", 2)[2])
+                self.assistant.store.delete_vip_offer_rule(oid)
+                text, kb = self._render_vip_rules()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer("Привязка удалена")
+                return
+            if data.startswith("vip:bind_list:"):
+                page = int(data.split(":", 2)[2])
+                text, kb = self._render_vip_bind_list(page)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data.startswith("vip:pick_offer:"):
+                oid = int(data.split(":", 2)[2])
+                text, kb = self._render_vip_pick_server(oid)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data.startswith("vip:pick_srv:"):
+                _, _, oid_s, sid_s = data.split(":", 3)
+                text, kb = self._render_vip_pick_duration(int(oid_s), int(sid_s))
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data.startswith("vip:pick_dur:"):
+                _, _, oid_s, sid_s, hrs_s = data.split(":", 4)
+                text, kb = self._render_vip_pick_mode(int(oid_s), int(sid_s), hrs_s)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data.startswith("vip:bind_save:"):
+                _, _, oid_s, sid_s, hrs_s, mode = data.split(":", 5)
+                oid, sid, hrs = int(oid_s), int(sid_s), float(hrs_s)
+                offer_title = ""
+                for it in load_lots_index(self.assistant.store):
+                    if int(it.get("offer_id", 0)) == oid:
+                        offer_title = str(it.get("title") or "")
+                        break
+                self.assistant.store.set_vip_offer_rule(
+                    oid,
+                    server_id=sid,
+                    duration_hours=hrs,
+                    offer_title=offer_title,
+                    access_mode=mode,
+                )
+                text, kb = self._render_vip_rules()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer("✅ Лот привязан к VIP-серверу!", show_alert=True)
+                return
+            if data.startswith("vip:rentals:"):
+                flt = data.split(":", 2)[2]
+                text, kb = self._render_vip_rentals(flt)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data.startswith("vip:rview:"):
+                rid = int(data.split(":", 2)[2])
+                text, kb = self._render_vip_rental_detail(rid)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer()
+                return
+            if data.startswith("vip:confirm:"):
+                rid = int(data.split(":", 2)[2])
+                updated, sent = await self.bridge.confirm_vip_rental(rid)
+                if updated is None:
+                    await callback.answer("Аренда не найдена", show_alert=True)
+                    return
+                text, kb = self._render_vip_rental_detail(rid)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer("✅ Таймер запущен" + (" и отправлен клиенту!" if sent else "!"))
+                return
+            if data.startswith("vip:ext:"):
+                _, _, rid_s, hrs_s = data.split(":", 3)
+                rid, hrs = int(rid_s), float(hrs_s)
+                updated = await self.bridge.extend_vip_rental_admin(rid, hrs)
+                if updated is None:
+                    await callback.answer("Аренда не найдена", show_alert=True)
+                    return
+                text, kb = self._render_vip_rental_detail(rid)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer(f"Продлено на +{format_duration_human(hrs)}")
+                return
+            if data.startswith("vip:revoke:"):
+                rid = int(data.split(":", 2)[2])
+                updated, ok, detail = await self.bridge.revoke_vip_rental_admin(rid)
+                if updated is None:
+                    await callback.answer("Аренда не найдена", show_alert=True)
+                    return
+                text, kb = self._render_vip_rental_detail(rid)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer(f"{'✅ ' if ok else '⚠️ '}{detail[:150]}", show_alert=True)
+                return
+            if data.startswith("vip:mark_exp:"):
+                rid = int(data.split(":", 2)[2])
+                self.assistant.store.update_vip_rental(rid, status="expired", last_error="")
+                text, kb = self._render_vip_rental_detail(rid)
+                await self._safe_edit(callback, text, kb)
+                await callback.answer("Отмечено как завершённое")
+                return
+
         await callback.answer()
 
     async def _send_reply(self, bot: Bot, chat_id: int, text: str) -> None:
@@ -1545,6 +2135,85 @@ class TelegramAssistantBot:
             await message.answer(status_line, reply_markup=back_kb, parse_mode=ParseMode.HTML)
             return True
 
+        if _VIP_COOKIE_TAG_RE.search(source_text):
+            raw_ck = message.text.strip()
+            back_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎮 Панель VIP", callback_data="vip:home")]])
+            if raw_ck.lower() in {"удалить", "очистить", "del", "clear"}:
+                self.bridge.vip.set_cookie("")
+                await message.answer("🗑 Roblox cookie удалён.", reply_markup=back_kb)
+                return True
+            me = await self.bridge.vip.client.get_authenticated_user(raw_ck)
+            if me is None:
+                await message.answer(
+                    "❌ Не удалось войти по этому cookie в Roblox. Проверьте, что скопировали значение <code>.ROBLOSECURITY</code> целиком.",
+                    reply_markup=back_kb,
+                    parse_mode=ParseMode.HTML,
+                )
+                return True
+            self.bridge.vip.set_cookie(raw_ck)
+            await message.answer(
+                f"✅ <b>Подключён Roblox-аккаунт @{html.escape(me.username)}</b> (<code>{me.user_id}</code>)!\n"
+                f"<i>Совет: удалите ваше прошлое сообщение с cookie из чата ради безопасности.</i>",
+                reply_markup=back_kb,
+                parse_mode=ParseMode.HTML,
+            )
+            return True
+
+        if _VIP_ADD_SERVER_TAG_RE.search(source_text):
+            parts = [p.strip() for p in message.text.strip().split("|")]
+            name = ""
+            link = ""
+            mode = "link"
+            vip_srv_id: int | None = None
+            if len(parts) >= 2:
+                name = parts[0]
+                link = parts[1]
+                if len(parts) >= 3 and parts[2].lower() in {"link", "friend", "whitelist"}:
+                    mode = parts[2].lower()
+                if len(parts) >= 4 and parts[3].isdigit():
+                    vip_srv_id = int(parts[3])
+            else:
+                # Forgiving single-line format: "Blox Fruits https://www.roblox.com/..."
+                url_m = re.search(r"https?://\S+", message.text)
+                if url_m:
+                    link = url_m.group(0).strip()
+                    name = message.text.replace(link, "").strip() or "VIP Сервер"
+                else:
+                    name = message.text.strip()
+            srv = self.assistant.store.create_or_update_vip_server(
+                name=name or "VIP Сервер",
+                invite_link=link,
+                vip_server_id=vip_srv_id,
+                access_mode=mode,
+            )
+            text, kb = self._render_vip_server_detail(srv.id)
+            await message.answer(f"✅ <b>VIP-сервер добавлен!</b>\n\n{text}", reply_markup=kb, parse_mode=ParseMode.HTML)
+            return True
+
+        edit_link_match = _VIP_EDIT_LINK_TAG_RE.search(source_text)
+        if edit_link_match:
+            sid = int(edit_link_match.group(1))
+            srv = self.assistant.store.get_vip_server(sid)
+            if srv is None:
+                await message.answer("❌ Сервер не найден.")
+                return True
+            parts = [p.strip() for p in message.text.strip().split("|")]
+            new_link = parts[0] if parts else srv.invite_link
+            new_vid = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else srv.vip_server_id
+            self.assistant.store.create_or_update_vip_server(
+                server_id=srv.id,
+                name=srv.name,
+                invite_link=new_link,
+                vip_server_id=new_vid,
+                universe_id=srv.universe_id,
+                access_mode=srv.access_mode,
+                max_slots=srv.max_slots,
+                notes=srv.notes,
+            )
+            text, kb = self._render_vip_server_detail(srv.id)
+            await message.answer(f"✅ <b>Обновлено!</b>\n\n{text}", reply_markup=kb, parse_mode=ParseMode.HTML)
+            return True
+
         match = _FP_CHAT_TAG_RE.search(source_text)
         if not match:
             return False
@@ -1671,6 +2340,7 @@ class TelegramAssistantBot:
         router.message.register(self.cmd_admin, Command("admin"))
         router.message.register(self.cmd_fp, Command("fp"))
         router.message.register(self.cmd_stock, Command("stock"))
+        router.message.register(self.cmd_vip, Command("vip"))
         router.message.register(self.cmd_lots, Command("lots"))
         router.message.register(self.cmd_raise, Command("raise"))
         router.message.register(self.cmd_report, Command("report"))
@@ -1698,6 +2368,7 @@ class TelegramAssistantBot:
                 BotCommand(command="mode", description="🎭 Режим и FunPay-симулятор"),
                 BotCommand(command="model", description="🧠 Выбрать модель ИИ"),
                 BotCommand(command="fp", description="🛒 Панель управления FunPay"),
+                BotCommand(command="vip", description="🎮 VIP-серверы Roblox (аренда)"),
                 BotCommand(command="stock", description="📦 Склад и автовыдача лотов"),
                 BotCommand(command="lots", description="⏱ Лоты, таймер и слежка"),
                 BotCommand(command="raise", description="🚀 Поднять лоты на FunPay"),

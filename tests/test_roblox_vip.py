@@ -1,0 +1,226 @@
+"""Tests for Roblox VIP auto-rental engine, review bonus, timers, and username parser."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+
+from src.config import Settings
+from src.memory_store import MemoryStore
+from src.roblox_vip import (
+    RobloxActionResult,
+    RobloxClient,
+    RobloxUser,
+    RobloxVipService,
+    extract_roblox_username_candidates,
+)
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        funpay_golden_key="test",
+        funpay_proxy=None,
+        dry_run=True,
+        funpay_reply_prefix="🤖 [AI]",
+        funpay_exception_users=(),
+        roblox_cookie="",
+        telegram_bot_token="",
+        telegram_admin_id=123,
+        telegram_sim_delay_seconds=0.0,
+        ai_base_url="http://localhost",
+        ai_api_key="test",
+        ai_model="test",
+        ai_fallback_models=(),
+        ai_max_tokens=900,
+        ai_temperature=0.3,
+        ai_timeout_seconds=10.0,
+        debounce_seconds=1.0,
+        short_term_history_limit=10,
+        max_buyer_memories_in_context=6,
+        max_global_memories_in_context=6,
+        runner_interval=3.0,
+        memory_db_path=tmp_path / "vip_test.db",
+        database_url="",
+        daily_report_hour=21,
+        shop_knowledge_path=tmp_path / "shop.md",
+        log_level="INFO",
+    )
+
+
+class _StubRobloxClient(RobloxClient):
+    def __init__(self, *, captcha_on_friend: bool = False) -> None:
+        super().__init__()
+        self.captcha_on_friend = captcha_on_friend
+        self.granted_friends: list[int] = []
+        self.revoked_friends: list[int] = []
+        self.whitelist_ops: list[tuple[int, int, bool]] = []
+
+    async def resolve_from_message(self, text: str) -> RobloxUser | None:
+        for cand in extract_roblox_username_candidates(text):
+            if cand.lower() in {"doshik_228", "pro_gamer77", "macro_king"}:
+                return RobloxUser(user_id=9001, username=cand, display_name=cand)
+        return None
+
+    async def get_authenticated_user(self, cookie: str) -> RobloxUser | None:
+        if cookie == "good_cookie":
+            return RobloxUser(user_id=555, username="TwinVipHost", display_name="TwinVipHost")
+        return None
+
+    async def grant_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
+        if self.captcha_on_friend:
+            return RobloxActionResult(
+                ok=False,
+                action="friend_request",
+                detail="Roblox запросил капчу/подтверждение — добавьте игрока вручную",
+                needs_manual=True,
+                captcha_required=True,
+            )
+        self.granted_friends.append(target_user_id)
+        return RobloxActionResult(ok=True, action="friend_accepted", detail="Принята заявка")
+
+    async def revoke_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
+        self.revoked_friends.append(target_user_id)
+        return RobloxActionResult(ok=True, action="unfriend", detail="Удалён из друзей")
+
+    async def update_whitelist(
+        self,
+        cookie: str,
+        vip_server_id: int,
+        target_user_id: int,
+        *,
+        allow: bool,
+    ) -> RobloxActionResult:
+        self.whitelist_ops.append((vip_server_id, target_user_id, allow))
+        return RobloxActionResult(ok=True, action="whitelist", detail="OK")
+
+
+def test_extract_roblox_username_candidates() -> None:
+    assert extract_roblox_username_candidates("привет мой ник @Doshik_228 зашёл") == ["Doshik_228"]
+    cands = extract_roblox_username_candidates("ник: Pro_Gamer77 ссылка https://www.roblox.com/share?code=abc123")
+    assert cands[0] == "Pro_Gamer77"
+    assert "share" not in cands
+    assert "roblox" not in cands
+
+
+def test_link_sale_and_review_bonus(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "vip.db")
+    srv = store.create_or_update_vip_server(
+        name="Blox Fruits VIP",
+        invite_link="https://www.roblox.com/share?code=test123",
+        access_mode="link",
+    )
+    store.set_vip_offer_rule(
+        84725082,
+        server_id=srv.id,
+        duration_hours=720.0,
+        offer_title="Blox Fruits 30 дней",
+        access_mode="link",
+    )
+    svc = RobloxVipService(_make_settings(tmp_path), store, client=_StubRobloxClient())
+
+    async def _run() -> None:
+        sale = await svc.handle_new_sale(
+            order_id="ORD100",
+            offer_id=84725082,
+            buyer_name="BuyerA",
+            buyer_chat_id="777",
+        )
+        assert sale is not None
+        assert "https://www.roblox.com/share?code=test123" in sale["buyer_message"]
+        assert "+1 ч." in sale["buyer_message"]
+        rental = sale["rental"]
+        assert rental.status == "active"
+        assert rental.expires_at is not None
+
+        # Low rating gets no bonus
+        no_bonus = await svc.process_review_bonus(order_id="ORD100", rating=3)
+        assert no_bonus is None
+
+        # Good review adds +1h once
+        old_exp = rental.expires_at
+        bonus = await svc.process_review_bonus(order_id="ORD100", rating=5)
+        assert bonus is not None
+        assert bonus["rental"].review_bonus_granted is True
+        assert bonus["rental"].expires_at >= old_exp + 3599
+
+        # Idempotent on duplicate review event
+        dup = await svc.process_review_bonus(order_id="ORD100", rating=5)
+        assert dup is None
+
+    asyncio.run(_run())
+    store.close()
+
+
+def test_friend_nick_flow_and_expiry_kick(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "vip2.db")
+    srv = store.create_or_update_vip_server(name="Bee Swarm VIP", access_mode="friend")
+    store.set_vip_offer_rule(999111, server_id=srv.id, duration_hours=1.0, offer_title="BSS 1 час", access_mode="friend")
+    stub = _StubRobloxClient(captcha_on_friend=False)
+    svc = RobloxVipService(_make_settings(tmp_path), store, client=stub)
+    svc.set_cookie("good_cookie")
+
+    async def _run() -> None:
+        sale = await svc.handle_new_sale(
+            order_id="ORD200",
+            offer_id=999111,
+            buyer_name="MacroGuy",
+            buyer_chat_id="888",
+        )
+        assert sale is not None
+        assert sale["rental"].status == "waiting_nick"
+        assert "TwinVipHost" in sale["buyer_message"]
+
+        # Non-existent nick triggers friendly retry prompt
+        bad = await svc.process_buyer_nick_message(chat_id="888", text="привет куда писать?")
+        assert bad is not None
+        assert "Не нашёл" in bad["buyer_message"]
+
+        # Real nick resolves and starts 1h timer
+        good = await svc.process_buyer_nick_message(chat_id="888", text="мой ник @Doshik_228")
+        assert good is not None
+        assert good["needs_manual"] is False
+        assert good["rental"].status == "active"
+        assert stub.granted_friends == [9001]
+
+        # Fast-forward expiry and verify unfriend cleanup
+        store.update_vip_rental(good["rental"].id, expires_at=time.time() - 10)
+        _, to_expire = await svc.find_due_events()
+        assert len(to_expire) == 1
+        r, s = to_expire[0]
+        rev = await svc.revoke_rental_access(r, s)
+        assert rev.ok is True
+        assert stub.revoked_friends == [9001]
+
+    asyncio.run(_run())
+    store.close()
+
+
+def test_friend_captcha_falls_back_to_manual_confirm(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "vip3.db")
+    srv = store.create_or_update_vip_server(name="Blox Fruits VIP", access_mode="friend")
+    store.set_vip_offer_rule(555000, server_id=srv.id, duration_hours=3.0, access_mode="friend")
+    stub = _StubRobloxClient(captcha_on_friend=True)
+    svc = RobloxVipService(_make_settings(tmp_path), store, client=stub)
+
+    async def _run() -> None:
+        await svc.handle_new_sale(
+            order_id="ORD300",
+            offer_id=555000,
+            buyer_name="BuyerC",
+            buyer_chat_id="999",
+        )
+        res = await svc.process_buyer_nick_message(chat_id="999", text="Pro_Gamer77")
+        assert res is not None
+        assert res["needs_manual"] is True
+        assert res["rental"].status == "pending_manual"
+        assert "[VIP_RENTAL#" in res["admin_notice"]
+
+        confirmed, _, buyer_msg = await svc.confirm_manual_grant(res["rental"].id)
+        assert confirmed is not None
+        assert confirmed.status == "active"
+        assert confirmed.expires_at is not None
+        assert "Доступ к VIP-серверу" in buyer_msg
+
+    asyncio.run(_run())
+    store.close()

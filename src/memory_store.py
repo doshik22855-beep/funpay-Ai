@@ -70,6 +70,58 @@ class PeriodStats:
     sales_totals: dict[str, float]
 
 
+@dataclass(frozen=True)
+class VipServerRecord:
+    """Configured Roblox VIP/private server available for rental."""
+
+    id: int
+    name: str
+    vip_server_id: int | None
+    universe_id: int | None
+    invite_link: str
+    access_mode: str  # 'link' | 'friend' | 'whitelist'
+    max_slots: int
+    notes: str
+    created_at: float
+    updated_at: float
+
+
+@dataclass(frozen=True)
+class VipOfferRule:
+    """Maps a FunPay offer_id to a VIP server and rental duration."""
+
+    offer_id: int
+    server_id: int
+    offer_title: str
+    duration_hours: float
+    access_mode: str
+    updated_at: float
+
+
+@dataclass(frozen=True)
+class VipRentalRecord:
+    """Single FunPay order rental lifecycle with timer and review bonus state."""
+
+    id: int
+    order_id: str
+    server_id: int
+    offer_id: int | None
+    buyer_name: str
+    buyer_chat_id: str
+    roblox_username: str
+    roblox_user_id: int | None
+    access_mode: str
+    duration_hours: float
+    started_at: float | None
+    expires_at: float | None
+    reminded_at: float | None
+    review_bonus_granted: bool
+    status: str  # waiting_nick | pending_manual | active | expired | revoke_failed | revoked
+    last_error: str
+    created_at: float
+    updated_at: float
+
+
 class MemoryStore:
     """Thread-safe SQLite/PostgreSQL store for buyers, chat history, memories, and stats."""
 
@@ -273,6 +325,60 @@ class MemoryStore:
                 currency TEXT NOT NULL DEFAULT '₽',
                 created_at DOUBLE PRECISION NOT NULL
             );
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS vip_servers (
+                id {pk_col},
+                name TEXT NOT NULL,
+                vip_server_id BIGINT,
+                universe_id BIGINT,
+                invite_link TEXT NOT NULL DEFAULT '',
+                access_mode TEXT NOT NULL DEFAULT 'link',
+                max_slots INTEGER NOT NULL DEFAULT 50,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            );
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS vip_offer_rules (
+                offer_id BIGINT PRIMARY KEY,
+                server_id BIGINT NOT NULL,
+                offer_title TEXT NOT NULL DEFAULT '',
+                duration_hours DOUBLE PRECISION NOT NULL,
+                access_mode TEXT NOT NULL DEFAULT '',
+                updated_at DOUBLE PRECISION NOT NULL
+            );
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS vip_rentals (
+                id {pk_col},
+                order_id TEXT UNIQUE NOT NULL,
+                server_id BIGINT NOT NULL,
+                offer_id BIGINT,
+                buyer_name TEXT NOT NULL DEFAULT '',
+                buyer_chat_id TEXT NOT NULL DEFAULT '',
+                roblox_username TEXT NOT NULL DEFAULT '',
+                roblox_user_id BIGINT,
+                access_mode TEXT NOT NULL,
+                duration_hours DOUBLE PRECISION NOT NULL,
+                started_at DOUBLE PRECISION,
+                expires_at DOUBLE PRECISION,
+                reminded_at DOUBLE PRECISION,
+                review_bonus_granted INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            );
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_vip_rentals_status_exp
+            ON vip_rentals (status, expires_at);
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_vip_rentals_chat
+            ON vip_rentals (buyer_chat_id, status);
             """,
         ])
 
@@ -708,6 +814,358 @@ class MemoryStore:
             sales_count=sales_count,
             sales_totals=sales_totals,
         )
+
+    # ------------------------------------------------------------------
+    # Roblox VIP Servers, Offer Rules & Rentals
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_vip_server(row: Any) -> VipServerRecord:
+        return VipServerRecord(
+            id=int(row["id"]),
+            name=str(row["name"]),
+            vip_server_id=int(row["vip_server_id"]) if row["vip_server_id"] is not None else None,
+            universe_id=int(row["universe_id"]) if row["universe_id"] is not None else None,
+            invite_link=str(row["invite_link"] or ""),
+            access_mode=str(row["access_mode"] or "link"),
+            max_slots=int(row["max_slots"] or 50),
+            notes=str(row["notes"] or ""),
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_vip_rule(row: Any) -> VipOfferRule:
+        return VipOfferRule(
+            offer_id=int(row["offer_id"]),
+            server_id=int(row["server_id"]),
+            offer_title=str(row["offer_title"] or ""),
+            duration_hours=float(row["duration_hours"]),
+            access_mode=str(row["access_mode"] or ""),
+            updated_at=float(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_vip_rental(row: Any) -> VipRentalRecord:
+        return VipRentalRecord(
+            id=int(row["id"]),
+            order_id=str(row["order_id"]),
+            server_id=int(row["server_id"]),
+            offer_id=int(row["offer_id"]) if row["offer_id"] is not None else None,
+            buyer_name=str(row["buyer_name"] or ""),
+            buyer_chat_id=str(row["buyer_chat_id"] or ""),
+            roblox_username=str(row["roblox_username"] or ""),
+            roblox_user_id=int(row["roblox_user_id"]) if row["roblox_user_id"] is not None else None,
+            access_mode=str(row["access_mode"] or "link"),
+            duration_hours=float(row["duration_hours"]),
+            started_at=float(row["started_at"]) if row["started_at"] is not None else None,
+            expires_at=float(row["expires_at"]) if row["expires_at"] is not None else None,
+            reminded_at=float(row["reminded_at"]) if row["reminded_at"] is not None else None,
+            review_bonus_granted=bool(row["review_bonus_granted"]),
+            status=str(row["status"] or "active"),
+            last_error=str(row["last_error"] or ""),
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    def create_or_update_vip_server(
+        self,
+        *,
+        server_id: int | None = None,
+        name: str,
+        invite_link: str = "",
+        vip_server_id: int | None = None,
+        universe_id: int | None = None,
+        access_mode: str = "link",
+        max_slots: int = 50,
+        notes: str = "",
+    ) -> VipServerRecord:
+        now = time.time()
+        clean_mode = access_mode if access_mode in {"link", "friend", "whitelist"} else "link"
+        if server_id is not None:
+            self._execute(
+                """
+                UPDATE vip_servers
+                SET name = ?, vip_server_id = ?, universe_id = ?, invite_link = ?,
+                    access_mode = ?, max_slots = ?, notes = ?, updated_at = ?
+                WHERE id = ?;
+                """,
+                (
+                    name.strip(),
+                    vip_server_id,
+                    universe_id,
+                    invite_link.strip(),
+                    clean_mode,
+                    max(1, int(max_slots)),
+                    notes.strip(),
+                    now,
+                    int(server_id),
+                ),
+            )
+            rec = self.get_vip_server(int(server_id))
+            if rec is not None:
+                return rec
+        new_id = self._insert_returning_id(
+            """
+            INSERT INTO vip_servers (
+                name, vip_server_id, universe_id, invite_link, access_mode, max_slots, notes, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                name.strip(),
+                vip_server_id,
+                universe_id,
+                invite_link.strip(),
+                clean_mode,
+                max(1, int(max_slots)),
+                notes.strip(),
+                now,
+                now,
+            ),
+        )
+        rec = self.get_vip_server(new_id)
+        assert rec is not None
+        return rec
+
+    def get_vip_server(self, server_id: int) -> VipServerRecord | None:
+        row = self._fetchone("SELECT * FROM vip_servers WHERE id = ?;", (int(server_id),))
+        return self._row_to_vip_server(row) if row else None
+
+    def get_vip_server_by_roblox_id(self, vip_server_id: int) -> VipServerRecord | None:
+        row = self._fetchone(
+            "SELECT * FROM vip_servers WHERE vip_server_id = ? LIMIT 1;",
+            (int(vip_server_id),),
+        )
+        return self._row_to_vip_server(row) if row else None
+
+    def list_vip_servers(self) -> list[VipServerRecord]:
+        rows = self._fetchall("SELECT * FROM vip_servers ORDER BY id ASC;")
+        return [self._row_to_vip_server(r) for r in rows]
+
+    def delete_vip_server(self, server_id: int) -> bool:
+        self._execute("DELETE FROM vip_offer_rules WHERE server_id = ?;", (int(server_id),))
+        self._execute("DELETE FROM vip_servers WHERE id = ?;", (int(server_id),))
+        return True
+
+    def set_vip_offer_rule(
+        self,
+        offer_id: int,
+        *,
+        server_id: int,
+        duration_hours: float,
+        offer_title: str = "",
+        access_mode: str = "",
+    ) -> VipOfferRule:
+        now = time.time()
+        clean_mode = access_mode if access_mode in {"link", "friend", "whitelist"} else ""
+        self._execute(
+            """
+            INSERT INTO vip_offer_rules (offer_id, server_id, offer_title, duration_hours, access_mode, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(offer_id) DO UPDATE SET
+                server_id = excluded.server_id,
+                offer_title = CASE WHEN excluded.offer_title != '' THEN excluded.offer_title ELSE vip_offer_rules.offer_title END,
+                duration_hours = excluded.duration_hours,
+                access_mode = excluded.access_mode,
+                updated_at = excluded.updated_at;
+            """,
+            (int(offer_id), int(server_id), offer_title.strip(), max(0.1, float(duration_hours)), clean_mode, now),
+        )
+        rule = self.get_vip_offer_rule(int(offer_id))
+        assert rule is not None
+        return rule
+
+    def get_vip_offer_rule(self, offer_id: int) -> VipOfferRule | None:
+        row = self._fetchone("SELECT * FROM vip_offer_rules WHERE offer_id = ?;", (int(offer_id),))
+        return self._row_to_vip_rule(row) if row else None
+
+    def list_vip_offer_rules(self) -> list[VipOfferRule]:
+        rows = self._fetchall("SELECT * FROM vip_offer_rules ORDER BY server_id ASC, duration_hours ASC;")
+        return [self._row_to_vip_rule(r) for r in rows]
+
+    def delete_vip_offer_rule(self, offer_id: int) -> bool:
+        self._execute("DELETE FROM vip_offer_rules WHERE offer_id = ?;", (int(offer_id),))
+        return True
+
+    def create_vip_rental(
+        self,
+        *,
+        order_id: str,
+        server_id: int,
+        offer_id: int | None,
+        buyer_name: str,
+        buyer_chat_id: str,
+        access_mode: str,
+        duration_hours: float,
+        status: str,
+        started_at: float | None = None,
+        expires_at: float | None = None,
+        roblox_username: str = "",
+        roblox_user_id: int | None = None,
+        last_error: str = "",
+    ) -> VipRentalRecord | None:
+        now = time.time()
+        try:
+            new_id = self._insert_returning_id(
+                """
+                INSERT INTO vip_rentals (
+                    order_id, server_id, offer_id, buyer_name, buyer_chat_id,
+                    roblox_username, roblox_user_id, access_mode, duration_hours,
+                    started_at, expires_at, reminded_at, review_bonus_granted,
+                    status, last_error, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?);
+                """,
+                (
+                    order_id,
+                    int(server_id),
+                    offer_id,
+                    buyer_name,
+                    buyer_chat_id,
+                    roblox_username,
+                    roblox_user_id,
+                    access_mode,
+                    float(duration_hours),
+                    started_at,
+                    expires_at,
+                    status,
+                    last_error,
+                    now,
+                    now,
+                ),
+            )
+            return self.get_vip_rental_by_id(new_id)
+        except Exception as exc:
+            if "unique" in str(exc).lower() or isinstance(exc, sqlite3.IntegrityError):
+                return None
+            raise
+
+    def get_vip_rental_by_id(self, rental_id: int) -> VipRentalRecord | None:
+        row = self._fetchone("SELECT * FROM vip_rentals WHERE id = ?;", (int(rental_id),))
+        return self._row_to_vip_rental(row) if row else None
+
+    def get_vip_rental_by_order(self, order_id: str) -> VipRentalRecord | None:
+        row = self._fetchone("SELECT * FROM vip_rentals WHERE order_id = ?;", (order_id,))
+        return self._row_to_vip_rental(row) if row else None
+
+    def get_waiting_nick_rental(self, chat_id: str) -> VipRentalRecord | None:
+        row = self._fetchone(
+            """
+            SELECT * FROM vip_rentals
+            WHERE buyer_chat_id = ? AND status = 'waiting_nick'
+            ORDER BY id DESC LIMIT 1;
+            """,
+            (str(chat_id),),
+        )
+        return self._row_to_vip_rental(row) if row else None
+
+    def list_vip_rentals(
+        self,
+        *,
+        statuses: tuple[str, ...] | None = None,
+        limit: int = 50,
+    ) -> list[VipRentalRecord]:
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            rows = self._fetchall(
+                f"SELECT * FROM vip_rentals WHERE status IN ({placeholders}) ORDER BY id DESC LIMIT ?;",
+                (*statuses, int(limit)),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM vip_rentals ORDER BY id DESC LIMIT ?;",
+                (int(limit),),
+            )
+        return [self._row_to_vip_rental(r) for r in rows]
+
+    def count_active_vip_rentals(self, server_id: int) -> int:
+        row = self._fetchone(
+            """
+            SELECT COUNT(*) AS cnt FROM vip_rentals
+            WHERE server_id = ? AND status IN ('active', 'waiting_nick', 'pending_manual');
+            """,
+            (int(server_id),),
+        )
+        return int(row["cnt"]) if row else 0
+
+    def update_vip_rental(self, rental_id: int, **fields: Any) -> VipRentalRecord | None:
+        allowed = {
+            "roblox_username",
+            "roblox_user_id",
+            "access_mode",
+            "started_at",
+            "expires_at",
+            "reminded_at",
+            "review_bonus_granted",
+            "status",
+            "last_error",
+            "buyer_chat_id",
+        }
+        assignments: list[str] = []
+        params: list[Any] = []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            assignments.append(f"{k} = ?")
+            if k == "review_bonus_granted":
+                params.append(1 if v else 0)
+            else:
+                params.append(v)
+        if not assignments:
+            return self.get_vip_rental_by_id(rental_id)
+        assignments.append("updated_at = ?")
+        params.append(time.time())
+        params.append(int(rental_id))
+        self._execute(
+            f"UPDATE vip_rentals SET {', '.join(assignments)} WHERE id = ?;",
+            tuple(params),
+        )
+        return self.get_vip_rental_by_id(rental_id)
+
+    def extend_vip_rental(
+        self,
+        rental_id: int,
+        extra_hours: float,
+        *,
+        mark_review_bonus: bool = False,
+    ) -> VipRentalRecord | None:
+        rec = self.get_vip_rental_by_id(rental_id)
+        if rec is None:
+            return None
+        now = time.time()
+        extra_sec = max(0.0, float(extra_hours) * 3600.0)
+        new_duration = rec.duration_hours + max(0.0, float(extra_hours))
+        if rec.expires_at is not None:
+            new_exp = max(now, rec.expires_at) + extra_sec
+            new_started = rec.started_at or now
+            new_status = "active" if rec.status in {"active", "expired", "revoke_failed"} else rec.status
+        else:
+            new_exp = None
+            new_started = rec.started_at
+            new_status = rec.status
+
+        self._execute(
+            """
+            UPDATE vip_rentals
+            SET duration_hours = ?, started_at = ?, expires_at = ?,
+                reminded_at = NULL,
+                status = ?,
+                review_bonus_granted = CASE WHEN ? = 1 THEN 1 ELSE review_bonus_granted END,
+                updated_at = ?
+            WHERE id = ?;
+            """,
+            (
+                new_duration,
+                new_started,
+                new_exp,
+                new_status,
+                1 if mark_review_bonus else 0,
+                now,
+                int(rental_id),
+            ),
+        )
+        return self.get_vip_rental_by_id(rental_id)
 
     def close(self) -> None:
         self._conn.close()

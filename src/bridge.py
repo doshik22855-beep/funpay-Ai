@@ -15,7 +15,8 @@ from aiogram.enums import ParseMode
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from src.config import Settings
-from src.memory_store import MemoryStore
+from src.memory_store import MemoryStore, VipRentalRecord
+from src.roblox_vip import RobloxVipService, format_duration_human, format_expiry_msk
 from src.shop_sync import (
     LOTS_CATALOG_SETTING_KEY,
     LOTS_COUNT_SETTING_KEY,
@@ -139,6 +140,7 @@ class FunPayTelegramBridge:
         self._fp_bot: FpBot | None = None
         self._tg_bot: TgBot | None = None
         self._cancel_batch_cb: Callable[[str], None] | None = None
+        self.vip = RobloxVipService(settings, store)
 
     def register_batch_canceller(self, cb: Callable[[str], None]) -> None:
         self._cancel_batch_cb = cb
@@ -710,3 +712,113 @@ class FunPayTelegramBridge:
             if now_msk.hour == target_hour and self.store.get_setting("last_daily_report_date", "") != today_str:
                 if await self.send_daily_report(hours=24):
                     self.store.set_setting("last_daily_report_date", today_str)
+
+    # ------------------------------------------------------------------
+    # Roblox VIP helpers & Telegram notifications
+    # ------------------------------------------------------------------
+
+    async def send_funpay_bot_message(self, chat_id: int | str, text: str) -> bool:
+        """Send an automated VIP system message to a FunPay chat without human-takeover lock."""
+        clean = sanitize_for_funpay(text)
+        if not clean:
+            return False
+        if self.settings.dry_run:
+            logger.info("[DRY_RUN] VIP message to FP chat %s:\n%s", chat_id, clean)
+            return True
+        if self._fp_bot is None:
+            return False
+        cid: int | str = int(chat_id) if str(chat_id).isdigit() else str(chat_id)
+        try:
+            await self._fp_bot.send_message(chat_id=cid, text=clean)
+            return True
+        except Exception as exc:
+            logger.warning("Failed to send VIP message to FP chat %s: %s", chat_id, exc)
+            return False
+
+    async def notify_vip_event(
+        self,
+        html_text: str,
+        *,
+        rental: VipRentalRecord | None = None,
+        show_manual_confirm: bool = False,
+        show_revoke_retry: bool = False,
+    ) -> None:
+        if not self._tg_bot or not self.admin_id:
+            return
+        rows: list[list[InlineKeyboardButton]] = []
+        if rental is not None:
+            if show_manual_confirm:
+                rows.append([
+                    InlineKeyboardButton(
+                        text="✅ Подтвердить выдачу (старт таймера)",
+                        callback_data=f"vip:confirm:{rental.id}",
+                    )
+                ])
+            if show_revoke_retry:
+                rows.append([
+                    InlineKeyboardButton(text="🔄 Повторить кик", callback_data=f"vip:revoke:{rental.id}"),
+                    InlineKeyboardButton(text="✅ Кикнул вручную", callback_data=f"vip:mark_exp:{rental.id}"),
+                ])
+            if rental.status in {"active", "pending_manual"} and not show_manual_confirm:
+                rows.append([
+                    InlineKeyboardButton(text="⏱ +1 ч", callback_data=f"vip:ext:{rental.id}:1"),
+                    InlineKeyboardButton(text="⛔ Кикнуть сейчас", callback_data=f"vip:revoke:{rental.id}"),
+                ])
+        rows.append([InlineKeyboardButton(text="🎮 Панель VIP-серверов", callback_data="vip:home")])
+        try:
+            await self._tg_bot.send_message(
+                chat_id=self.admin_id,
+                text=html_text[:4000],
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.debug("Failed to notify TG about VIP event: %s", exc)
+
+    async def confirm_vip_rental(self, rental_id: int) -> tuple[VipRentalRecord | None, bool]:
+        rental, _, buyer_msg = await self.vip.confirm_manual_grant(rental_id)
+        if rental is None:
+            return None, False
+        sent = False
+        if rental.buyer_chat_id and buyer_msg:
+            sent = await self.send_funpay_bot_message(rental.buyer_chat_id, buyer_msg)
+        return rental, sent
+
+    async def extend_vip_rental_admin(self, rental_id: int, extra_hours: float) -> VipRentalRecord | None:
+        rental = self.store.get_vip_rental_by_id(rental_id)
+        if rental is None:
+            return None
+        was_revoked = rental.status in {"expired", "revoke_failed", "revoked"}
+        updated = self.store.extend_vip_rental(rental_id, extra_hours, mark_review_bonus=False)
+        if updated is None:
+            return None
+        server = self.store.get_vip_server(updated.server_id)
+        if was_revoked and server is not None and updated.access_mode in {"friend", "whitelist"}:
+            await self.vip.grant_rental_access(updated, server)
+        if updated.buyer_chat_id:
+            await self.send_funpay_bot_message(
+                updated.buyer_chat_id,
+                f"⏱ Ваша VIP-аренда продлена ещё на +{format_duration_human(extra_hours)} (до {format_expiry_msk(updated.expires_at)}).",
+            )
+        return updated
+
+    async def revoke_vip_rental_admin(self, rental_id: int) -> tuple[VipRentalRecord | None, bool, str]:
+        rental = self.store.get_vip_rental_by_id(rental_id)
+        if rental is None:
+            return None, False, "Аренда не найдена"
+        server = self.store.get_vip_server(rental.server_id)
+        if server is None:
+            updated = self.store.update_vip_rental(rental.id, status="revoked", last_error="")
+            return updated, True, "Закрыто (сервер удалён)"
+        res = await self.vip.revoke_rental_access(rental, server)
+        if res.ok:
+            updated = self.store.update_vip_rental(rental.id, status="revoked", last_error="")
+            if rental.buyer_chat_id:
+                await self.send_funpay_bot_message(
+                    rental.buyer_chat_id,
+                    f"⏱ Аренда VIP-сервера «{server.name}» завершена. Спасибо за игру!",
+                )
+            return updated, True, res.detail
+        updated = self.store.update_vip_rental(rental.id, status="revoke_failed", last_error=res.detail)
+        return updated, False, res.detail

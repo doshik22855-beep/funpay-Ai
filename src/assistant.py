@@ -38,13 +38,24 @@ _HUMAN_ATTN_RE = (
     "возврат",
     "верни деньги",
     "манибек",
+    "манибэк",
     "жалоб",
     "арбитраж",
+    "поддержк",
+    "техподдерж",
+    "скам",
+    "мошенн",
+    "обман",
+    "кинул",
+    "1 звезд",
+    "1★",
+    "шантаж",
     "позови продав",
     "живого продав",
     "позови админ",
     "передал продав",
     "передам продав",
+    "передам тикет",
     "передам ваш запрос",
 )
 
@@ -56,13 +67,14 @@ def _detect_needs_human(user_text: str, reply_text: str) -> bool:
 
 def _load_shop_knowledge(path: Path, store: MemoryStore | None = None) -> str:
     chunks: list[str] = []
-    if path.exists():
-        try:
-            text = path.read_text(encoding="utf-8").strip()
-            if text:
-                chunks.append(text)
-        except Exception as exc:
-            logger.warning("Failed to read shop knowledge %s: %s", path, exc)
+    for candidate in (path, path.parent / "funpay_playbook.md"):
+        if candidate.exists():
+            try:
+                text = candidate.read_text(encoding="utf-8").strip()
+                if text:
+                    chunks.append(text)
+            except Exception as exc:
+                logger.warning("Failed to read shop knowledge %s: %s", candidate, exc)
 
     lots_path = path.parent / "lots_catalog.md"
     lots_text = ""
@@ -76,7 +88,7 @@ def _load_shop_knowledge(path: Path, store: MemoryStore | None = None) -> str:
     if lots_text:
         chunks.append(lots_text)
 
-    return "\n\n".join(chunks)[:18000]
+    return "\n\n".join(chunks)[:48000]
 
 
 class FunPayAIAssistant:

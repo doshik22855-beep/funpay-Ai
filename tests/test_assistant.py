@@ -85,3 +85,38 @@ def test_assistant_remembers_and_reuses_buyer_context(tmp_path: Path):
         assert "Играет на PS5" in second_system_prompt
     finally:
         store.close()
+
+
+def test_assistant_loads_funpay_playbook_without_truncating_and_flags_scam_disputes(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    (tmp_path / "funpay_playbook.md").write_text(
+        "Пункт 1.1: без ТГ и ДС. Арбитраж читает чат.",
+        encoding="utf-8",
+    )
+    (tmp_path / "lots_catalog.md").write_text(
+        "VIP Лот 1\n" + ("X" * 21000) + "\nХВОСТ_КАТАЛОГА_НА_МЕСТЕ",
+        encoding="utf-8",
+    )
+    store = MemoryStore(settings.memory_db_path)
+    ai = _SeqFakeAIClient([
+        "Всё общение строго в чате FunPay, передал ситуацию продавцу NFDOJFDSFI.",
+        '{"operations":[]}',
+    ])
+    assistant = FunPayAIAssistant(settings, store, ai)  # type: ignore[arg-type]
+
+    try:
+        out = asyncio.run(
+            assistant.handle_buyer_message(
+                buyer_key="fp_user:888",
+                chat_id="9002",
+                buyer_name="Шантажист",
+                user_text="кинь тг или ставлю 1 звезда и пишу в поддержку про скам",
+            )
+        )
+        sys_prompt = ai.calls[0][0]["content"]
+        assert "Пункт 1.1: без ТГ и ДС" in sys_prompt
+        assert "ХВОСТ_КАТАЛОГА_НА_МЕСТЕ" in sys_prompt
+        assert "Арбитраж" in sys_prompt
+        assert out.needs_human is True
+    finally:
+        store.close()

@@ -963,7 +963,7 @@ class FunPayBotRunner:
                             bonus_h = self.vip.get_review_bonus_hours()
                             rem_hint = ""
                             if not rental.review_bonus_granted and bonus_h > 0:
-                                rem_hint = f"\n🎁 Кстати, за честный отзыв бот ещё может накинуть +{format_duration_human(bonus_h)}!"
+                                rem_hint = f"\n🎁 Успейте оставить отзыв 5★ прямо сейчас — бот сразу добавит +{format_duration_human(bonus_h)} к таймеру!"
                             msg = (
                                 f"⏳ Напоминание: ваша аренда VIP-сервера «{server.name}» скоро заканчивается! "
                                 f"Если хотите продлить — оформите новый заказ.{rem_hint}"

@@ -134,6 +134,8 @@ def test_link_sale_and_review_bonus(tmp_path: Path) -> None:
 
         no_bonus = await svc.process_review_bonus(order_id="ORD100", rating=3)
         assert no_bonus is None
+        no_bonus4 = await svc.process_review_bonus(order_id="ORD100", rating=4)
+        assert no_bonus4 is None
 
         old_exp = rental.expires_at
         bonus = await svc.process_review_bonus(order_id="ORD100", rating=5)

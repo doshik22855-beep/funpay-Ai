@@ -706,7 +706,10 @@ class RobloxVipService:
         bonus_h = self.get_review_bonus_hours()
         if bonus_h <= 0:
             return ""
-        return f"\n🎁 Бонус: оставьте честный отзыв после получения доступа — бот автоматически продлит аренду ещё на +{format_duration_human(bonus_h)}!"
+        return (
+            f"\n🎁 Бонус: подтвердите заказ и оставьте отзыв 5★ прямо сейчас — "
+            f"бот автоматически сразу добавит ещё +{format_duration_human(bonus_h)} к вашему таймеру!"
+        )
 
     async def handle_new_sale(
         self,
@@ -989,11 +992,11 @@ class RobloxVipService:
         order_id: str,
         rating: int | None,
     ) -> dict[str, Any] | None:
-        """Grant automatic bonus hours when a verified VIP buyer leaves a 4-5 star review."""
+        """Grant automatic bonus hours when a verified VIP buyer leaves a 5-star review."""
         bonus_hours = self.get_review_bonus_hours()
         if bonus_hours <= 0:
             return None
-        if rating is not None and rating < 4:
+        if rating is not None and rating < 5:
             return None
 
         rental = self.store.get_vip_rental_by_order(order_id)

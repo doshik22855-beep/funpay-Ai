@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 import re
@@ -404,18 +405,67 @@ class RobloxClient:
             captcha_required=cap,
         )
 
+    async def unblock_user(self, cookie: str, target_user_id: int) -> bool:
+        """Unblock user via Roblox user-blocking API so they can re-buy or claim review bonus."""
+        if not (cookie or "").strip():
+            return False
+        st, _, _, _ = await self._authed_request(
+            "POST",
+            f"https://apis.roblox.com/user-blocking-api/v1/users/{int(target_user_id)}/unblock-user",
+            cookie,
+            json_body={},
+        )
+        return st in {200, 204}
+
+    async def evict_via_block(self, cookie: str, target_user_id: int) -> tuple[bool, str]:
+        """Briefly block then unblock a user to immediately kick them out of any active VIP server."""
+        if not (cookie or "").strip():
+            return False, "Нет cookie"
+        st, _, txt, cap = await self._authed_request(
+            "POST",
+            f"https://apis.roblox.com/user-blocking-api/v1/users/{int(target_user_id)}/block-user",
+            cookie,
+            json_body={},
+        )
+        if st not in {200, 204}:
+            reason = "капча/проверка при блокировке" if cap else f"block {st}: {txt[:120]}"
+            return False, reason
+        await asyncio.sleep(1.5)
+        await self.unblock_user(cookie, target_user_id)
+        return True, "кикнут из комнаты"
+
     async def revoke_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
-        """Remove buyer from twin account friends list on expiry."""
+        """Evict buyer from active VIP server (block+unblock) and remove from friends."""
         if not (cookie or "").strip():
             return RobloxActionResult(ok=False, action="unfriend", detail="Нет cookie", needs_manual=True)
+
+        evicted, evict_msg = await self.evict_via_block(cookie, target_user_id)
         st, _, txt, cap = await self._authed_request(
             "POST",
             f"https://friends.roblox.com/v1/users/{int(target_user_id)}/unfriend",
             cookie,
             json_body={},
         )
-        if st == 200:
-            return RobloxActionResult(ok=True, action="unfriend", detail="Удалён из друзей")
+        # Roblox block already unfriends automatically in many cases (400 if not friends anymore)
+        unfriended = st == 200 or (evicted and st == 400)
+        if unfriended and evicted:
+            return RobloxActionResult(
+                ok=True,
+                action="evicted_and_unfriended",
+                detail="Кикнут с VIP-сервера и удалён из друзей",
+            )
+        if unfriended:
+            return RobloxActionResult(
+                ok=True,
+                action="unfriend",
+                detail=f"Удалён из друзей ({evict_msg})",
+            )
+        if evicted:
+            return RobloxActionResult(
+                ok=True,
+                action="evicted",
+                detail="Кикнут с сервера через block/unblock",
+            )
         return RobloxActionResult(
             ok=False,
             action="unfriend",
@@ -824,7 +874,10 @@ class RobloxVipService:
                 expires_at=expires,
                 last_error="",
             )
-            link_line = f"\n🔗 Ссылка для входа: {server.invite_link}" if server.invite_link else ""
+            if updated.access_mode == "friend":
+                link_line = "\n📍 Как зайти: откройте игру → вкладка Servers → Private Servers → нажмите Join у сервера бота!"
+            else:
+                link_line = f"\n🔗 Ссылка для входа: {server.invite_link}" if server.invite_link else ""
             if res.action == "friend_request_sent":
                 extra = "📩 Бот отправил вам заявку в друзья в Roblox — примите её, чтобы зайти на сервер!"
             elif res.action == "friend_accepted":
@@ -900,7 +953,10 @@ class RobloxVipService:
         )
         dur_str = format_duration_human(rental.duration_hours)
         srv_name = server.name if server else "VIP"
-        link_line = f"\n🔗 Ссылка: {server.invite_link}" if (server and server.invite_link) else ""
+        if rental.access_mode == "friend":
+            link_line = "\n📍 Как зайти: откройте игру → вкладка Servers → Private Servers → нажмите Join!"
+        else:
+            link_line = f"\n🔗 Ссылка: {server.invite_link}" if (server and server.invite_link) else ""
         buyer_msg = (
             f"✅ Доступ к VIP-серверу «{srv_name}» открыт!{link_line}\n"
             f"⏱ Таймер запущен на {dur_str} (до {format_expiry_msk(expires)}). Приятной игры!"
@@ -1041,15 +1097,15 @@ class RobloxVipService:
             if best_srv is None:
                 continue
 
-            hours = self._parse_hours_from_title(title) or 720.0
-            if "ссылк" in hay or hours >= 48.0:
+            hours = self._parse_hours_from_title(title) or 1.0
+            if "ссылк" in hay:
                 mode = "link"
             elif best_srv.access_mode == "whitelist" and best_srv.vip_server_id and has_cookie:
                 mode = "whitelist"
-            elif has_cookie:
+            elif has_cookie or hours < 48.0:
                 mode = "friend"
             else:
-                mode = best_srv.access_mode or "link"
+                mode = best_srv.access_mode or "friend"
 
             self.store.set_vip_offer_rule(
                 oid,

@@ -226,6 +226,26 @@ def test_friend_captcha_falls_back_to_manual_confirm(tmp_path: Path) -> None:
     store.close()
 
 
+def test_real_client_revoke_friend_evicts_and_unfriends() -> None:
+    calls: list[tuple[str, str]] = []
+
+    class _MockEvictClient(RobloxClient):
+        async def _authed_request(self, method: str, url: str, cookie: str, *, json_body=None):
+            calls.append((method, url))
+            return 200, {}, "{}", False
+
+    async def _run() -> None:
+        client = _MockEvictClient()
+        res = await client.revoke_friend("cookie123", 777888)
+        assert res.ok is True
+        assert res.action == "evicted_and_unfriended"
+        assert any("block-user" in u for _, u in calls)
+        assert any("unblock-user" in u for _, u in calls)
+        assert any("unfriend" in u for _, u in calls)
+
+    asyncio.run(_run())
+
+
 def test_auto_bind_offers_from_index(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path / "vip4.db")
     srv_bf = store.create_or_update_vip_server(name="Blox Fruits", invite_link="https://rbx.test/bf")

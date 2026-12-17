@@ -585,7 +585,7 @@ class TelegramAssistantBot:
             f"🖥 <b>Серверы:</b> {len(servers)} · 🔗 <b>Лоты:</b> {len(rules)} · 👥 <b>Аренды:</b> {len(active_rentals)}\n"
             f"🎁 <b>Бонус за отзыв:</b> {bonus_txt}"
             "</blockquote>\n\n"
-            "<i>Добавьте серверы и нажмите «⚡ Авто-привязать все VIP лоты» в разделе 🔗 Лоты.</i>"
+            "<i>Почасовая аренда: бот добавляет в друзья, следит за таймером, кикает с сервера по истечении и продлевает на +1ч за отзыв.</i>"
         )
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -767,12 +767,11 @@ class TelegramAssistantBot:
     def _render_vip_pick_duration(self, offer_id: int, server_id: int) -> tuple[str, InlineKeyboardMarkup]:
         presets = [
             ("⏱ 1 час", "1"),
+            ("⏱ 2 часа", "2"),
             ("⏱ 3 часа", "3"),
-            ("⏱ 6 часов", "6"),
+            ("⏱ 5 часов", "5"),
             ("⏱ 12 часов", "12"),
-            ("📅 24 часа (1 день)", "24"),
-            ("📅 7 дней", "168"),
-            ("📅 30 дней (месяц)", "720"),
+            ("📅 24 часа (сутки)", "24"),
         ]
         rows: list[list[InlineKeyboardButton]] = []
         for i in range(0, len(presets), 2):
@@ -786,9 +785,9 @@ class TelegramAssistantBot:
 
     def _render_vip_pick_mode(self, offer_id: int, server_id: int, hours: str) -> tuple[str, InlineKeyboardMarkup]:
         rows = [
-            [InlineKeyboardButton(text="🔗 Авто-ссылка сразу (30 дн / общий)", callback_data=f"vip:bind_save:{offer_id}:{server_id}:{hours}:link")],
-            [InlineKeyboardButton(text="🤝 Друзья по нику (почасовая + кик)", callback_data=f"vip:bind_save:{offer_id}:{server_id}:{hours}:friend")],
+            [InlineKeyboardButton(text="🤝 Друзья по нику (добавить → кик + удалить)", callback_data=f"vip:bind_save:{offer_id}:{server_id}:{hours}:friend")],
             [InlineKeyboardButton(text="🛡 Whitelist по нику (если есть Server ID)", callback_data=f"vip:bind_save:{offer_id}:{server_id}:{hours}:whitelist")],
+            [InlineKeyboardButton(text="🔗 Авто-ссылка сразу", callback_data=f"vip:bind_save:{offer_id}:{server_id}:{hours}:link")],
             [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vip:pick_srv:{offer_id}:{server_id}")],
         ]
         return "⚙️ <b>Как бот должен выдавать доступ при покупке этого лота?</b>", InlineKeyboardMarkup(inline_keyboard=rows)

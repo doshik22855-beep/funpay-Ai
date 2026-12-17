@@ -685,7 +685,10 @@ class TelegramAssistantBot:
                         callback_data=f"vip:rule_del:{r.offer_id}",
                     )
                 ])
-        rows.append([InlineKeyboardButton(text="➕ Привязать лот FunPay", callback_data="vip:bind_list:0")])
+        rows.append([
+            InlineKeyboardButton(text="⚡ Авто-привязать все VIP лоты", callback_data="vip:autobind"),
+        ])
+        rows.append([InlineKeyboardButton(text="➕ Привязать вручную", callback_data="vip:bind_list:0")])
         rows.append([InlineKeyboardButton(text="⬅️ К VIP-панели", callback_data="vip:home")])
         return "\n".join(lines)[:4000], InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1869,6 +1872,16 @@ class TelegramAssistantBot:
                 await self._safe_edit(callback, text, kb)
                 await callback.answer()
                 return
+            if data == "vip:autobind":
+                lots_idx = load_lots_index(self.assistant.store)
+                cnt = vip.auto_bind_offers_from_index(lots_idx)
+                text, kb = self._render_vip_rules()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer(
+                    f"⚡ Авто-привязано лотов: {cnt}!" if cnt else "Подходящих VIP-лотов пока не найдено (сначала создайте лоты и нажмите «🔄 Изучить сейчас»).",
+                    show_alert=True,
+                )
+                return
             if data.startswith("vip:rule_del:"):
                 oid = int(data.split(":", 2)[2])
                 self.assistant.store.delete_vip_offer_rule(oid)
@@ -2160,34 +2173,46 @@ class TelegramAssistantBot:
             return True
 
         if _VIP_ADD_SERVER_TAG_RE.search(source_text):
-            parts = [p.strip() for p in message.text.strip().split("|")]
-            name = ""
-            link = ""
-            mode = "link"
-            vip_srv_id: int | None = None
-            if len(parts) >= 2:
-                name = parts[0]
-                link = parts[1]
-                if len(parts) >= 3 and parts[2].lower() in {"link", "friend", "whitelist"}:
-                    mode = parts[2].lower()
-                if len(parts) >= 4 and parts[3].isdigit():
-                    vip_srv_id = int(parts[3])
-            else:
-                # Forgiving single-line format: "Blox Fruits https://www.roblox.com/..."
-                url_m = re.search(r"https?://\S+", message.text)
-                if url_m:
-                    link = url_m.group(0).strip()
-                    name = message.text.replace(link, "").strip() or "VIP Сервер"
+            lines_raw = [ln.strip() for ln in message.text.splitlines() if ln.strip()]
+            created = []
+            for line in lines_raw:
+                parts = [p.strip() for p in line.split("|")]
+                name = ""
+                link = ""
+                mode = "link"
+                vip_srv_id: int | None = None
+                if len(parts) >= 2:
+                    name = parts[0]
+                    link = parts[1]
+                    if len(parts) >= 3 and parts[2].lower() in {"link", "friend", "whitelist"}:
+                        mode = parts[2].lower()
+                    if len(parts) >= 4 and parts[3].isdigit():
+                        vip_srv_id = int(parts[3])
                 else:
-                    name = message.text.strip()
-            srv = self.assistant.store.create_or_update_vip_server(
-                name=name or "VIP Сервер",
-                invite_link=link,
-                vip_server_id=vip_srv_id,
-                access_mode=mode,
-            )
-            text, kb = self._render_vip_server_detail(srv.id)
-            await message.answer(f"✅ <b>VIP-сервер добавлен!</b>\n\n{text}", reply_markup=kb, parse_mode=ParseMode.HTML)
+                    url_m = re.search(r"https?://\S+", line)
+                    if url_m:
+                        link = url_m.group(0).strip()
+                        name = line.replace(link, "").strip() or "VIP Сервер"
+                    else:
+                        name = line
+                srv = self.assistant.store.create_or_update_vip_server(
+                    name=name or "VIP Сервер",
+                    invite_link=link,
+                    vip_server_id=vip_srv_id,
+                    access_mode=mode,
+                )
+                created.append(srv)
+
+            if len(created) == 1:
+                text, kb = self._render_vip_server_detail(created[0].id)
+                await message.answer(f"✅ <b>VIP-сервер добавлен!</b>\n\n{text}", reply_markup=kb, parse_mode=ParseMode.HTML)
+            else:
+                text, kb = self._render_vip_servers()
+                await message.answer(
+                    f"✅ <b>Массово добавлено серверов: {len(created)} шт.!</b>\n\n{text}",
+                    reply_markup=kb,
+                    parse_mode=ParseMode.HTML,
+                )
             return True
 
         edit_link_match = _VIP_EDIT_LINK_TAG_RE.search(source_text)

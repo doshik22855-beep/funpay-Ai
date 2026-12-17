@@ -224,3 +224,30 @@ def test_friend_captcha_falls_back_to_manual_confirm(tmp_path: Path) -> None:
 
     asyncio.run(_run())
     store.close()
+
+
+def test_auto_bind_offers_from_index(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "vip4.db")
+    srv_bf = store.create_or_update_vip_server(name="Blox Fruits", invite_link="https://rbx.test/bf")
+    srv_fisch = store.create_or_update_vip_server(name="Fisch", invite_link="https://rbx.test/fisch")
+    svc = RobloxVipService(_make_settings(tmp_path), store, client=_StubRobloxClient())
+    svc.set_cookie("good_cookie")
+
+    lots = [
+        {"offer_id": 101, "title": "VIP СЕРВЕР Blox Fruits | 30 ДНЕЙ ССЫЛКОЙ", "sub_name": "Roblox / Blox Fruits"},
+        {"offer_id": 102, "title": "VIP СЕРВЕР Blox Fruits | 3 часа", "sub_name": "Roblox / Blox Fruits"},
+        {"offer_id": 103, "title": "ВИП сервер Fisch | 24 часа", "sub_name": "Roblox / Fisch"},
+        {"offer_id": 104, "title": "Гайд по FPS Roblox", "sub_name": "Roblox / Прочее"},
+    ]
+    count = svc.auto_bind_offers_from_index(lots)
+    assert count == 3
+
+    r1 = store.get_vip_offer_rule(101)
+    assert r1 is not None and r1.server_id == srv_bf.id and r1.duration_hours == 720.0 and r1.access_mode == "link"
+    r2 = store.get_vip_offer_rule(102)
+    assert r2 is not None and r2.server_id == srv_bf.id and r2.duration_hours == 3.0 and r2.access_mode == "friend"
+    r3 = store.get_vip_offer_rule(103)
+    assert r3 is not None and r3.server_id == srv_fisch.id and r3.duration_hours == 24.0 and r3.access_mode == "friend"
+    assert store.get_vip_offer_rule(104) is None
+    store.close()
+

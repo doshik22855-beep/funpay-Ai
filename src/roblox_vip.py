@@ -986,3 +986,78 @@ class RobloxVipService:
                 to_remind.append((rental, server))
 
         return to_remind, to_expire
+
+    @staticmethod
+    def _parse_hours_from_title(title: str) -> float | None:
+        low = title.lower()
+        m_days = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:дн(?:я|ей)?|д\b|day|days)", low)
+        if m_days:
+            return max(1.0, float(m_days.group(1).replace(",", ".")) * 24.0)
+        m_hrs = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:час(?:а|ов)?|ч\b|hr|hours?)", low)
+        if m_hrs:
+            return max(0.5, float(m_hrs.group(1).replace(",", ".")))
+        if "месяц" in low or "навсегда" in low:
+            return 720.0
+        if "недел" in low:
+            return 168.0
+        if "сутки" in low or "день" in low:
+            return 24.0
+        if "час" in low:
+            return 1.0
+        return None
+
+    def auto_bind_offers_from_index(self, lots_index: list[dict[str, Any]]) -> int:
+        """Auto-bind VIP FunPay lots to matching VIP servers by game name and duration."""
+        servers = self.store.list_vip_servers()
+        if not servers or not lots_index:
+            return 0
+        has_cookie = bool(self.get_cookie())
+        bound_count = 0
+        for item in lots_index:
+            oid_raw = item.get("offer_id")
+            if not oid_raw:
+                continue
+            oid = int(oid_raw)
+            title = str(item.get("title") or "")
+            sub_name = str(item.get("sub_name") or "")
+            hay = f"{title} {sub_name}".lower()
+            if "vip" not in hay and "вип" not in hay and "приват" not in hay:
+                continue
+
+            best_srv = None
+            best_score = 0
+            for srv in servers:
+                s_low = re.sub(r"\b(vip|вип|server|сервер)\b", " ", srv.name.lower())
+                tokens = [t for t in re.split(r"[\s/|,\-–—]+", s_low) if len(t) >= 3]
+                if not tokens:
+                    continue
+                hits = sum(1 for tok in tokens if re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", hay))
+                needed = len(tokens) if len(tokens) <= 2 else len(tokens) - 1
+                if hits >= needed:
+                    score = (hits * 100) // len(tokens)
+                    if score > best_score:
+                        best_score = score
+                        best_srv = srv
+            if best_srv is None:
+                continue
+
+            hours = self._parse_hours_from_title(title) or 720.0
+            if "ссылк" in hay or hours >= 48.0:
+                mode = "link"
+            elif best_srv.access_mode == "whitelist" and best_srv.vip_server_id and has_cookie:
+                mode = "whitelist"
+            elif has_cookie:
+                mode = "friend"
+            else:
+                mode = best_srv.access_mode or "link"
+
+            self.store.set_vip_offer_rule(
+                oid,
+                server_id=best_srv.id,
+                duration_hours=hours,
+                offer_title=title,
+                access_mode=mode,
+            )
+            bound_count += 1
+        return bound_count
+

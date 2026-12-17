@@ -42,6 +42,7 @@ _LOT_POSTMSG_TAG_RE = re.compile(r"\[LOT_POSTMSG#(\d+)#(\d+)\]")
 _VIP_COOKIE_TAG_RE = re.compile(r"\[VIP_COOKIE\]")
 _VIP_ADD_SERVER_TAG_RE = re.compile(r"\[VIP_ADD_SERVER\]")
 _VIP_EDIT_LINK_TAG_RE = re.compile(r"\[VIP_EDIT_LINK#(\d+)\]")
+_VIP_TEST_NICK_TAG_RE = re.compile(r"\[VIP_TEST_NICK\]")
 
 MODE_INFO: dict[str, tuple[str, str]] = {
     "gpt": (
@@ -602,7 +603,7 @@ class TelegramAssistantBot:
                     InlineKeyboardButton(text="🔍 Импорт серверов", callback_data="vip:discover"),
                 ],
                 [
-                    InlineKeyboardButton(text=rot_txt, callback_data="vip:toggle_rotate"),
+                    InlineKeyboardButton(text="🧪 Тест выдачи (по нику)", callback_data="vip:test_prompt"),
                     InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
                 ],
             ]
@@ -1785,6 +1786,26 @@ class TelegramAssistantBot:
                 await self._safe_edit(callback, text, kb)
                 await callback.answer("Авто-сброс часовых ссылок ВКЛ" if new_val else "Авто-сброс ссылок ВЫКЛ")
                 return
+            if data == "vip:test_prompt":
+                back_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="vip:home")]])
+                await self._safe_edit(
+                    callback,
+                    "🧪 <b>Проверка реальной выдачи Roblox</b> <code>[VIP_TEST_NICK]</code>\n\n"
+                    "<blockquote>Сделайте <b>Reply (Ответить)</b> на это сообщение любым тестовым ником Roblox "
+                    "(например, вашей основой), и бот прямо сейчас проверит поиск аккаунта и добавление в друзья!</blockquote>",
+                    back_kb,
+                )
+                await callback.answer()
+                return
+            if data.startswith("vip:test_kick:"):
+                tid = int(data.split(":", 2)[2])
+                cookie = vip.get_cookie()
+                res = await vip.client.revoke_friend(cookie, tid)
+                await callback.answer(
+                    f"{'✅ ' if res.ok else '⚠️ '}{res.detail[:150]}",
+                    show_alert=True,
+                )
+                return
             if data == "vip:cookie_prompt":
                 back_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="vip:home")]])
                 await self._safe_edit(
@@ -2191,6 +2212,37 @@ class TelegramAssistantBot:
             )
             status_line = "🗑 Инструкция очищена." if not val else f"✅ <b>Сохранил авто-инструкцию для лота #{offer_id}!</b>"
             await message.answer(status_line, reply_markup=back_kb, parse_mode=ParseMode.HTML)
+            return True
+
+        if _VIP_TEST_NICK_TAG_RE.search(source_text):
+            cookie = self.bridge.vip.get_cookie()
+            back_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎮 Панель VIP", callback_data="vip:home")]])
+            if not cookie:
+                await message.answer("⚠️ Сначала подключите Roblox Cookie в /vip!", reply_markup=back_kb)
+                return True
+            user = await self.bridge.vip.client.resolve_from_message(message.text)
+            if user is None:
+                await message.answer(
+                    f"❌ Игрок <code>{html.escape(message.text.strip())}</code> не найден в Roblox.",
+                    reply_markup=back_kb,
+                    parse_mode=ParseMode.HTML,
+                )
+                return True
+            res = await self.bridge.vip.client.grant_friend(cookie, user.user_id)
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="⛔ Проверить кик (block+unfriend)", callback_data=f"vip:test_kick:{user.user_id}")],
+                    [InlineKeyboardButton(text="🎮 Панель VIP", callback_data="vip:home")],
+                ]
+            )
+            status_badge = "✅ УСПЕХ" if res.ok else ("🚨 КАПЧА / РУЧНОЕ" if res.captcha_required else "⚠️ НУЖНО ВРУЧНУЮ")
+            await message.answer(
+                f"🧪 <b>Результат живой проверки выдачи:</b> {status_badge}\n"
+                f"Игрок: <b>{html.escape(user.username)}</b> (<code>{user.user_id}</code>)\n"
+                f"Ответ Roblox: {html.escape(res.detail)}",
+                reply_markup=kb,
+                parse_mode=ParseMode.HTML,
+            )
             return True
 
         if _VIP_COOKIE_TAG_RE.search(source_text):

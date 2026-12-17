@@ -36,6 +36,7 @@ from src.shop_sync import (
     LOTS_LAST_WATCH_SETTING_KEY,
     fetch_offer_details_summary,
     get_offer_stock_info,
+    load_lots_index,
     raise_profile_categories,
     sync_and_watch_lots,
     sync_profile_lots,
@@ -675,7 +676,8 @@ class FunPayBotRunner:
             paused = bool(self.bridge and self.bridge.paused)
             takeover_rem = get_chat_takeover_remaining(self.assistant.store, chat_key)
 
-            if takeover_rem <= 0 and combined_text:
+            # Paid VIP waiting_nick delivery stays active even if the owner replied manually pre-sale.
+            if combined_text:
                 vip_nick_res = await self.vip.process_buyer_nick_message(
                     chat_id=chat_key,
                     text=combined_text,
@@ -922,6 +924,16 @@ class FunPayBotRunner:
         try:
             count = await sync_profile_lots(bot, catalog_path, store=self.assistant.store)
             logger.info("Синхронизировано и изучено лотов профиля в %s: %d", catalog_path, count)
+            vip_created, vip_bound = self.vip.sync_servers_from_lots_index(
+                load_lots_index(self.assistant.store),
+                only_missing=True,
+            )
+            if vip_created or vip_bound:
+                logger.info(
+                    "Авто-привязка VIP-лотов на старте: новых серверов=%d, новых привязок=%d",
+                    vip_created,
+                    vip_bound,
+                )
         except Exception as exc:
             logger.warning("Не удалось автоматически загрузить лоты профиля: %s", exc)
 
@@ -948,6 +960,10 @@ class FunPayBotRunner:
                         try:
                             cnt, changes = await sync_and_watch_lots(bot, catalog_path, self.assistant.store)
                             logger.info("Слежка за лотами: проверено %d шт., изменений: %d", cnt, len(changes))
+                            self.vip.sync_servers_from_lots_index(
+                                load_lots_index(self.assistant.store),
+                                only_missing=True,
+                            )
                             if changes and self.bridge:
                                 await self.bridge.notify_lot_changes(changes, cnt)
                             if self.bridge:

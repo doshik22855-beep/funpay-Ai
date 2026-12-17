@@ -1028,6 +1028,17 @@ class RobloxVipService:
             }
 
         was_revoked = rental.status in {"expired", "revoke_failed"}
+        if was_revoked:
+            ref_ts = rental.started_at or rental.created_at
+            if (dt.datetime.now(dt.timezone.utc).timestamp() - ref_ts) > 24 * 3600:
+                self.store.update_vip_rental(rental.id, review_bonus_granted=True)
+                return {
+                    "rental": self.store.get_vip_rental_by_id(rental.id),
+                    "server": self.store.get_vip_server(rental.server_id),
+                    "bonus_hours": 0.0,
+                    "regrant_needed": False,
+                    "chat_message": "Спасибо за 5★ отзыв! (Бонусный час доступен в течение 24ч после аренды).",
+                }
         updated = self.store.extend_vip_rental(rental.id, bonus_hours, mark_review_bonus=True)
         if updated is None:
             return None
@@ -1103,7 +1114,12 @@ class RobloxVipService:
             return 1.0
         return None
 
-    def auto_bind_offers_from_index(self, lots_index: list[dict[str, Any]]) -> int:
+    def auto_bind_offers_from_index(
+        self,
+        lots_index: list[dict[str, Any]],
+        *,
+        only_missing: bool = False,
+    ) -> int:
         """Auto-bind VIP FunPay lots to matching VIP servers by game name and duration."""
         servers = self.store.list_vip_servers()
         if not servers or not lots_index:
@@ -1122,6 +1138,8 @@ class RobloxVipService:
             if not oid_raw:
                 continue
             oid = int(oid_raw)
+            if only_missing and self.store.get_vip_offer_rule(oid) is not None:
+                continue
             title = str(item.get("title") or "")
             sub_name = str(item.get("sub_name") or "")
             hay = f"{title} {sub_name}".lower()
@@ -1174,7 +1192,12 @@ class RobloxVipService:
             bound_count += 1
         return bound_count
 
-    def sync_servers_from_lots_index(self, lots_index: list[dict[str, Any]]) -> tuple[int, int]:
+    def sync_servers_from_lots_index(
+        self,
+        lots_index: list[dict[str, Any]],
+        *,
+        only_missing: bool = False,
+    ) -> tuple[int, int]:
         """Extract games from synced VIP FunPay lots, create missing friend-mode servers, and auto-bind all offers."""
         existing = {s.name.strip().lower(): s for s in self.store.list_vip_servers()}
         created = 0
@@ -1197,6 +1220,6 @@ class RobloxVipService:
                 )
                 existing[key] = srv
                 created += 1
-        bound = self.auto_bind_offers_from_index(lots_index)
+        bound = self.auto_bind_offers_from_index(lots_index, only_missing=only_missing)
         return created, bound
 

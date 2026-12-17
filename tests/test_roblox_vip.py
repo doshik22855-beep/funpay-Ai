@@ -280,6 +280,24 @@ def test_quantity_multiplier_and_post_expiry_review_bonus(tmp_path: Path) -> Non
         assert bonus["rental"].expires_at > time.time() + 3500
         assert stub.granted_friends.count(9001) == 2
 
+        # Old >24h expired rental does not re-open indefinitely
+        sale_old = await svc.handle_new_sale(
+            order_id="ORD_OLD",
+            offer_id=777111,
+            buyer_name="OldBuyer",
+            buyer_chat_id="556",
+        )
+        assert sale_old is not None
+        store.update_vip_rental(
+            sale_old["rental"].id,
+            status="expired",
+            started_at=time.time() - 48 * 3600,
+            expires_at=time.time() - 47 * 3600,
+        )
+        old_bonus = await svc.process_review_bonus(order_id="ORD_OLD", rating=5)
+        assert old_bonus is not None and old_bonus["bonus_hours"] == 0.0
+        assert store.get_vip_rental_by_order("ORD_OLD").status == "expired"
+
     asyncio.run(_run())
     store.close()
 
@@ -510,6 +528,136 @@ def test_full_runner_e2e_vip_friend_kick_and_review_bonus(tmp_path: Path) -> Non
         assert len(sent_fp_reviews) == 1
         assert any("Спасибо за отзыв! Продлили" in t for _, t in sent_fp_messages)
         assert any("request-friendship" in u for _, u in roblox_calls[rev_calls_before:])
+
+    asyncio.run(_run())
+    store.close()
+
+
+def test_vip_takeover_still_delivers_nick_and_only_missing_preserves_manual(tmp_path: Path) -> None:
+    """VIP waiting_nick must fulfill even if owner texted pre-sale, and only_missing must keep manual rules."""
+    from types import SimpleNamespace
+    from src.ai_client import AIResponse
+    from src.assistant import FunPayAIAssistant
+    from src.bridge import FunPayTelegramBridge, set_chat_human_takeover
+    from src.funpay_runner import FunPayBotRunner
+
+    base = _make_settings(tmp_path)
+    settings = Settings(**{**base.__dict__, "dry_run": False, "debounce_seconds": 0.05})
+    store = MemoryStore(settings.memory_db_path)
+
+    class _FakeAI:
+        async def complete(self, messages, **kwargs):
+            return AIResponse(text="unused", model="fake")
+
+    sent_fp_messages: list[tuple[object, str]] = []
+
+    class _FakeStorage:
+        async def is_message_sent_by_bot(self, msg_id: int) -> bool:
+            return False
+
+    class _FakeFpBot:
+        initialized = True
+        userid = 999
+        username = "NFDOJFDSFI"
+
+        def __init__(self) -> None:
+            self.storage = _FakeStorage()
+
+        async def send_message(self, chat_id, text: str):
+            sent_fp_messages.append((chat_id, text))
+            return SimpleNamespace(id=500 + len(sent_fp_messages))
+
+        async def get_offers(self, *args, **kwargs):
+            return []
+
+    assistant = FunPayAIAssistant(settings, store, _FakeAI())  # type: ignore[arg-type]
+    bridge = FunPayTelegramBridge(settings, store)
+    bridge.vip = RobloxVipService(settings, store, client=_StubRobloxClient())
+    bridge.vip.set_cookie("good_cookie")
+
+    srv = store.create_or_update_vip_server(name="Fisch", access_mode="link", invite_link="https://www.roblox.com/share?code=custom")
+    store.set_vip_offer_rule(
+        85476438,
+        server_id=srv.id,
+        duration_hours=12.0,
+        offer_title="🎮 VIP Fisch | ⏱ 12 ЧАСОВ",
+        access_mode="whitelist",
+    )
+
+    # only_missing=True must keep manual whitelist rule #85476438 while binding #85476439
+    created, bound = bridge.vip.sync_servers_from_lots_index(
+        [
+            {"offer_id": 85476438, "title": "🎮 VIP Fisch | ⏱ 12 ЧАСОВ", "sub_name": "Roblox / Fisch"},
+            {"offer_id": 85476439, "title": "🎮 VIP Fisch | ⏱ 1 ЧАС", "sub_name": "Roblox / Fisch"},
+        ],
+        only_missing=True,
+    )
+    assert created == 0
+    assert bound == 1
+    kept = store.get_vip_offer_rule(85476438)
+    assert kept is not None and kept.access_mode == "whitelist"
+
+    # Switch to friend mode for runner takeover test
+    store.set_vip_offer_rule(
+        85476438,
+        server_id=srv.id,
+        duration_hours=12.0,
+        offer_title="🎮 VIP Fisch | ⏱ 12 ЧАСОВ",
+        access_mode="friend",
+    )
+
+    fp_bot = _FakeFpBot()
+    bridge.attach_funpay_bot(fp_bot)  # type: ignore[arg-type]
+    runner = FunPayBotRunner(settings, assistant, bridge=bridge)
+    runner._last_counterparties_sync = time.time() + 9999
+
+    async def _run() -> None:
+        # Owner answered pre-sale -> human_takeover is active on chat 310183119
+        set_chat_human_takeover(store, "310183119", seconds=900)
+        sale_event = SimpleNamespace(
+            get_order_preview=lambda: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    id="CTCBEP5D",
+                    counterparty=SimpleNamespace(id=3002, username="ggml4"),
+                    title="🎮 VIP Fisch | ⏱ 12 ЧАСОВ",
+                    total=SimpleNamespace(value=12.0, character="₽"),
+                ),
+            ),
+            get_order_page=lambda: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    chat=SimpleNamespace(id=310183119),
+                    delivered_goods=None,
+                    order_subcategory_id=2932,
+                    amount=1,
+                    short_description="🎮 VIP Fisch | ⏱ 12 ЧАСОВ",
+                ),
+            ),
+        )
+        await runner.on_new_sale(sale_event, fp_bot)  # type: ignore[arg-type]
+        rental = store.get_vip_rental_by_order("CTCBEP5D")
+        assert rental is not None and rental.status == "waiting_nick"
+
+        # Buyer replies with Roblox nick while human_takeover is still active -> must STILL deliver!
+        buyer_msg_ev = SimpleNamespace(
+            message=SimpleNamespace(
+                id=80001,
+                chat_id=310183119,
+                chat_identifier=310183119,
+                chat_name="users-999-3002",
+                sender_id=3002,
+                sender_username="ggml4",
+                text="Doshik_228",
+                image_url=None,
+            )
+        )
+        await runner.on_new_message(buyer_msg_ev, fp_bot)  # type: ignore[arg-type]
+        await asyncio.sleep(0.15)
+        active = store.get_vip_rental_by_order("CTCBEP5D")
+        assert active is not None and active.status == "active"
+        assert active.roblox_username == "Doshik_228"
+        assert any("запущена на 12 ч." in t for _, t in sent_fp_messages)
 
     asyncio.run(_run())
     store.close()

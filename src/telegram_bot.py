@@ -152,7 +152,10 @@ class TelegramAssistantBot:
             InlineKeyboardButton(text=f"⏱ Задержка FP: {int(sim_delay)}с", callback_data="toggle:delay"),
             InlineKeyboardButton(text=think_label, callback_data="toggle:thinking"),
         ])
-        rows.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home")])
+        rows.append([
+            InlineKeyboardButton(text="⬅️ К ИИ", callback_data="nav:ai"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
+        ])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _build_model_keyboard(self, current_model: str) -> InlineKeyboardMarkup:
@@ -165,58 +168,81 @@ class TelegramAssistantBot:
                     callback_data=f"model:{model_id}",
                 )
             ])
-        rows.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home")])
+        rows.append([
+            InlineKeyboardButton(text="⬅️ К ИИ", callback_data="nav:ai"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
+        ])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _build_main_reply_keyboard(self) -> ReplyKeyboardMarkup:
-        """Compact persistent bottom bar for one-tap navigation inside Telegram."""
+        """Compact 2x2 persistent bottom bar for one-tap navigation inside Telegram."""
         return ReplyKeyboardMarkup(
             keyboard=[
                 [KeyboardButton(text="🏠 Меню"), KeyboardButton(text="🛒 Пульт FunPay")],
-                [KeyboardButton(text="📦 Лоты и таймер"), KeyboardButton(text="🎭 Режимы ИИ")],
-                [KeyboardButton(text="📜 Правила"), KeyboardButton(text="⚙️ Статус")],
+                [KeyboardButton(text="🎮 VIP Roblox"), KeyboardButton(text="📜 Правила")],
             ],
             resize_keyboard=True,
             is_persistent=True,
-            input_field_placeholder="Напишите сообщение или нажмите кнопку ниже…",
+            input_field_placeholder="Напишите сообщение или выберите раздел…",
         )
 
     def _build_home_keyboard(self) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
+                    InlineKeyboardButton(text="🛒 Магазин FunPay", callback_data="nav:fp"),
                     InlineKeyboardButton(text="🎮 VIP Roblox", callback_data="vip:home"),
                 ],
                 [
-                    InlineKeyboardButton(text="📦 Лоты и таймер", callback_data="nav:lots"),
-                    InlineKeyboardButton(text="📦 Склад выдачи", callback_data="stock:list:0"),
+                    InlineKeyboardButton(text="🤖 ИИ и настройки", callback_data="nav:ai"),
+                    InlineKeyboardButton(text="📊 Сводка 24ч", callback_data="nav:report"),
                 ],
+            ]
+        )
+
+    def _build_ai_hub_keyboard(self, user_id: int) -> InlineKeyboardMarkup:
+        state = self._get_state(user_id)
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="🎭 Режимы ИИ", callback_data="nav:mode"),
+                    InlineKeyboardButton(text=f"🎭 Режим: {_mode_label(state.mode)}", callback_data="nav:mode"),
                     InlineKeyboardButton(text="🧠 Модель ИИ", callback_data="nav:model"),
                 ],
                 [
                     InlineKeyboardButton(text="📜 Правила ИИ", callback_data="nav:rules"),
-                    InlineKeyboardButton(text="📊 Отчёт 24ч", callback_data="nav:report"),
+                    InlineKeyboardButton(text="🗂 Память ИИ", callback_data="nav:memory"),
                 ],
                 [
-                    InlineKeyboardButton(text="🗂 Память", callback_data="nav:memory"),
-                    InlineKeyboardButton(text="⚙️ Настройки", callback_data="nav:status"),
+                    InlineKeyboardButton(text="⚙️ Статус", callback_data="nav:status"),
+                    InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
                 ],
             ]
+        )
+
+    def _format_ai_hub_text(self, user_id: int) -> str:
+        state = self._get_state(user_id)
+        rules_count = sum(
+            1 for m in self.assistant.store.list_memories(scope="global")
+            if m.fact_key.startswith("owner_rule_")
+        )
+        think = "ВКЛ" if state.show_thinking else "ВЫКЛ"
+        return (
+            "🤖 <b>ИИ и настройки</b>\n\n"
+            "<blockquote>"
+            f"🎭 <b>Режим:</b> {html.escape(_mode_label(state.mode))}\n"
+            f"🧠 <b>Модель:</b> {html.escape(_model_label(state.model))}\n"
+            f"📜 <b>Правил магазина:</b> {rules_count}\n"
+            f"💭 <b>Мысли и память:</b> {think}"
+            "</blockquote>\n\n"
+            "<i>Выберите, что настроить:</i>"
         )
 
     def _build_status_keyboard(self) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="🧠 Сменить модель", callback_data="nav:model"),
-                    InlineKeyboardButton(text="🎭 Сменить режим", callback_data="nav:mode"),
-                ],
-                [
-                    InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
-                    InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home"),
+                    InlineKeyboardButton(text="⬅️ К ИИ", callback_data="nav:ai"),
+                    InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
                 ],
             ]
         )
@@ -237,11 +263,11 @@ class TelegramAssistantBot:
                     callback_data=f"rule_del:{rule.id}",
                 )
             ])
+        rows.append([InlineKeyboardButton(text="🎓 Добавить правило", callback_data="nav:teach")])
         rows.append([
-            InlineKeyboardButton(text="🎓 Добавить правило", callback_data="nav:teach"),
-            InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
+            InlineKeyboardButton(text="⬅️ К ИИ", callback_data="nav:ai"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
         ])
-        rows.append([InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home")])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def _build_teach_keyboard(self) -> InlineKeyboardMarkup:
@@ -249,8 +275,8 @@ class TelegramAssistantBot:
             inline_keyboard=[
                 [InlineKeyboardButton(text="📜 К списку правил", callback_data="nav:rules")],
                 [
-                    InlineKeyboardButton(text="🛒 В пульт FunPay", callback_data="nav:fp"),
-                    InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home"),
+                    InlineKeyboardButton(text="⬅️ К ИИ", callback_data="nav:ai"),
+                    InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
                 ],
             ]
         )
@@ -258,10 +284,10 @@ class TelegramAssistantBot:
     def _build_report_keyboard(self) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🔄 Обновить отчёт", callback_data="nav:report")],
+                [InlineKeyboardButton(text="🔄 Обновить", callback_data="nav:report")],
                 [
-                    InlineKeyboardButton(text="🛒 В пульт FunPay", callback_data="nav:fp"),
-                    InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home"),
+                    InlineKeyboardButton(text="🛒 Магазин FunPay", callback_data="nav:fp"),
+                    InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
                 ],
             ]
         )
@@ -271,8 +297,8 @@ class TelegramAssistantBot:
         if show_clear:
             rows.append([InlineKeyboardButton(text="🧹 Очистить память симулятора", callback_data="reset:memory")])
         rows.append([
-            InlineKeyboardButton(text="🎭 Режимы", callback_data="nav:mode"),
-            InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home"),
+            InlineKeyboardButton(text="⬅️ К ИИ", callback_data="nav:ai"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
         ])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -284,21 +310,24 @@ class TelegramAssistantBot:
             "⏸ Пауза" if (self.bridge and self.bridge.paused)
             else ("🟢 Активен" if (self.bridge and self.bridge.fp_ready) else "⚪️ Выкл")
         )
-        raise_state = "🟢 в тайминг" if (self.bridge and self.bridge.auto_raise_enabled) else "⏹ выкл"
+        raise_state = "🟢 авто" if (self.bridge and self.bridge.auto_raise_enabled) else "⏹ выкл"
         lots_count = self.assistant.store.get_setting("lots_catalog_count", "0") or "0"
-        rules_count = sum(
-            1 for m in self.assistant.store.list_memories(scope="global")
-            if m.fact_key.startswith("owner_rule_")
+        vip_servers = len(self.assistant.store.list_vip_servers())
+        vip_active = len(
+            self.assistant.store.list_vip_rentals(
+                statuses=("active", "waiting_nick", "pending_manual", "revoke_failed"),
+                limit=200,
+            )
         )
         return (
             f"🎛 <b>Главное меню</b> — {name}\n\n"
             "<blockquote>"
-            f"🛒 <b>FunPay:</b> {fp_state} | 📦 <b>Лотов:</b> {lots_count}\n"
-            f"🚀 <b>Поднятие:</b> {raise_state} | 📜 <b>Правил:</b> {rules_count}\n"
-            f"🎭 <b>Режим ТГ:</b> {html.escape(_mode_label(state.mode))}\n"
-            f"🧠 <b>Модель:</b> {html.escape(_model_label(state.model))} | 🗄 {db_kind}"
+            f"🛒 <b>FunPay:</b> {fp_state} · {lots_count} лотов · Поднятие: {raise_state}\n"
+            f"🎮 <b>VIP Roblox:</b> {vip_servers} серв. · {vip_active} активных аренд\n"
+            f"🧠 <b>ИИ:</b> {html.escape(_model_label(state.model))} · {html.escape(_mode_label(state.mode))}\n"
+            f"🗄 <b>База:</b> {db_kind}"
             "</blockquote>\n\n"
-            "💡 <i>Все разделы открываются прямо в этом окне кнопками ниже.</i>"
+            "<i>Выберите нужный раздел ниже 👇</i>"
         )
 
     def _format_mode_text(self, user_id: int) -> str:
@@ -320,7 +349,7 @@ class TelegramAssistantBot:
             return
         name = message.from_user.first_name or message.from_user.username or "друг"
         await message.answer(
-            "⚡ Нижняя панель закреплена",
+            "👋 На связи! Кнопки быстрого доступа внизу 👇",
             reply_markup=self._build_main_reply_keyboard(),
             disable_notification=True,
         )
@@ -339,7 +368,7 @@ class TelegramAssistantBot:
             "🔔 Уведомления: ВКЛ" if self.bridge.notify_enabled else "🔕 Уведомления: ВЫКЛ"
         )
         raise_btn = (
-            "🚀 Авто-поднятие: ВКЛ" if self.bridge.auto_raise_enabled else "🚀 Авто-поднятие: ВЫКЛ"
+            "🚀 Поднятие: ВКЛ" if self.bridge.auto_raise_enabled else "🚀 Поднятие: ВЫКЛ"
         )
         return InlineKeyboardMarkup(
             inline_keyboard=[
@@ -349,21 +378,14 @@ class TelegramAssistantBot:
                     InlineKeyboardButton(text=raise_btn, callback_data="fp:toggle_raise"),
                 ],
                 [
-                    InlineKeyboardButton(text="📦 Склад автовыдачи", callback_data="stock:list:0"),
-                    InlineKeyboardButton(text="🎮 VIP Roblox", callback_data="vip:home"),
+                    InlineKeyboardButton(text="📦 Лоты и таймер", callback_data="nav:lots"),
+                    InlineKeyboardButton(text="📦 Склад выдачи", callback_data="stock:list:0"),
                 ],
                 [
-                    InlineKeyboardButton(text="⏱ Лоты и таймер", callback_data="nav:lots"),
-                    InlineKeyboardButton(text="⚡ Заказы и отзывы", callback_data="fp:auto_menu"),
+                    InlineKeyboardButton(text="⚡ Авто-фичи", callback_data="fp:auto_menu"),
+                    InlineKeyboardButton(text="👥 Клиенты", callback_data="fp:memories"),
                 ],
-                [
-                    InlineKeyboardButton(text="📜 Правила ИИ", callback_data="nav:rules"),
-                    InlineKeyboardButton(text="📊 Отчёт за 24ч", callback_data="nav:report"),
-                ],
-                [
-                    InlineKeyboardButton(text="👥 Клиенты FunPay", callback_data="fp:memories"),
-                    InlineKeyboardButton(text="⬅️ Главное меню", callback_data="nav:home"),
-                ],
+                [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="nav:home")],
             ]
         )
 
@@ -557,14 +579,13 @@ class TelegramAssistantBot:
         rot_txt = "🔄 Сброс часовых ссылок: ВКЛ" if vip.get_auto_rotate_hourly_links() else "🔄 Сброс часовых ссылок: ВЫКЛ"
 
         text = (
-            "🎮 <b>VIP-серверы Roblox — Авто-аренда</b>\n\n"
+            "🎮 <b>VIP-серверы Roblox</b>\n\n"
             "<blockquote>"
-            f"🍪 <b>Аккаунт Roblox:</b> {cookie_txt}\n"
-            f"🖥 <b>Серверов:</b> {len(servers)} · <b>Привязано лотов:</b> {len(rules)}\n"
-            f"👥 <b>Активных / ждут выдачу:</b> {len(active_rentals)}\n"
-            f"🎁 <b>Бонус за честный отзыв:</b> {bonus_txt}"
+            f"🍪 <b>Аккаунт:</b> {cookie_txt}\n"
+            f"🖥 <b>Серверы:</b> {len(servers)} · 🔗 <b>Лоты:</b> {len(rules)} · 👥 <b>Аренды:</b> {len(active_rentals)}\n"
+            f"🎁 <b>Бонус за отзыв:</b> {bonus_txt}"
             "</blockquote>\n\n"
-            "<i>Добавьте VIP-сервер, привяжите к нему лоты FunPay (на 1ч, 24ч, 30д) — и бот сам будет выдавать доступ, следить за таймерами и накидывать +1ч за отзыв!</i>"
+            "<i>Добавьте серверы и нажмите «⚡ Авто-привязать все VIP лоты» в разделе 🔗 Лоты.</i>"
         )
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -574,17 +595,14 @@ class TelegramAssistantBot:
                 ],
                 [
                     InlineKeyboardButton(text=f"👥 Арендаторы ({len(active_rentals)})", callback_data="vip:rentals:active"),
-                ],
-                [
                     InlineKeyboardButton(text=bonus_txt, callback_data="vip:toggle_bonus"),
-                    InlineKeyboardButton(text=rot_txt, callback_data="vip:toggle_rotate"),
                 ],
                 [
-                    InlineKeyboardButton(text="🍪 Подключить Roblox Cookie", callback_data="vip:cookie_prompt"),
+                    InlineKeyboardButton(text="🍪 Cookie Roblox", callback_data="vip:cookie_prompt"),
                     InlineKeyboardButton(text="🔍 Импорт серверов", callback_data="vip:discover"),
                 ],
                 [
-                    InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp"),
+                    InlineKeyboardButton(text=rot_txt, callback_data="vip:toggle_rotate"),
                     InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
                 ],
             ]
@@ -1219,6 +1237,10 @@ class TelegramAssistantBot:
             name = callback.from_user.first_name or callback.from_user.username or "друг"
             if target == "home":
                 await self._safe_edit(callback, self._format_home_text(uid, name), self._build_home_keyboard())
+                await callback.answer()
+                return
+            if target == "ai":
+                await self._safe_edit(callback, self._format_ai_hub_text(uid), self._build_ai_hub_keyboard(uid))
                 await callback.answer()
                 return
             if target == "mode":
@@ -2278,6 +2300,16 @@ class TelegramAssistantBot:
         if text == "🛒 Пульт FunPay":
             await self.cmd_fp(message)
             return True
+        if text == "🎮 VIP Roblox":
+            await self.cmd_vip(message)
+            return True
+        if text == "🤖 ИИ и правила":
+            await message.answer(
+                self._format_ai_hub_text(message.from_user.id),  # type: ignore[union-attr]
+                reply_markup=self._build_ai_hub_keyboard(message.from_user.id),  # type: ignore[union-attr]
+                parse_mode=ParseMode.HTML,
+            )
+            return True
         if text == "📦 Лоты и таймер":
             await self.cmd_lots(message)
             return True
@@ -2390,21 +2422,11 @@ class TelegramAssistantBot:
             await bot.delete_webhook(drop_pending_updates=False)
             await bot.set_my_commands([
                 BotCommand(command="start", description="🏠 Главное меню"),
-                BotCommand(command="mode", description="🎭 Режим и FunPay-симулятор"),
-                BotCommand(command="model", description="🧠 Выбрать модель ИИ"),
-                BotCommand(command="fp", description="🛒 Панель управления FunPay"),
-                BotCommand(command="vip", description="🎮 VIP-серверы Roblox (аренда)"),
-                BotCommand(command="stock", description="📦 Склад и автовыдача лотов"),
-                BotCommand(command="lots", description="⏱ Лоты, таймер и слежка"),
-                BotCommand(command="raise", description="🚀 Поднять лоты на FunPay"),
-                BotCommand(command="teach", description="🎓 Обучить ИИ своему правилу"),
-                BotCommand(command="rules", description="📜 Список правил обучения"),
-                BotCommand(command="report", description="📊 Сводка FunPay за 24 часа"),
-                BotCommand(command="memory", description="🗂 Умная память симулятора"),
-                BotCommand(command="thinking", description="💭 Показ мыслей и памяти"),
-                BotCommand(command="status", description="⚙️ Текущие настройки"),
-                BotCommand(command="sysprompt", description="✍️ Свой системный промпт"),
-                BotCommand(command="reset", description="🗑 Очистить диалог"),
+                BotCommand(command="fp", description="🛒 Магазин FunPay"),
+                BotCommand(command="vip", description="🎮 VIP-серверы Roblox"),
+                BotCommand(command="stock", description="📦 Склад автовыдачи"),
+                BotCommand(command="teach", description="🎓 Обучить ИИ правилу"),
+                BotCommand(command="report", description="📊 Сводка за 24 часа"),
             ])
         except Exception as exc:
             logger.warning("Telegram бот не запущен (проверьте токен BotFather): %s", exc)

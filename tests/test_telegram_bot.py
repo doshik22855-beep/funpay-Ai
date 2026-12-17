@@ -204,8 +204,17 @@ def test_tg_quick_reply_keyboard_and_inline_rule_delete(tmp_path: Path):
     try:
         main_kb = tg_bot._build_main_reply_keyboard()
         btn_texts = [b.text for row in main_kb.keyboard for b in row]
+        assert len(btn_texts) == 4
         assert "🛒 Пульт FunPay" in btn_texts
+        assert "🎮 VIP Roblox" in btn_texts
         assert "📜 Правила" in btn_texts
+
+        home_kb = tg_bot._build_home_keyboard()
+        home_texts = [b.text for row in home_kb.inline_keyboard for b in row]
+        assert home_texts == ["🛒 Магазин FunPay", "🎮 VIP Roblox", "🤖 ИИ и настройки", "📊 Сводка 24ч"]
+
+        asyncio.run(tg_bot.on_callback(_FakeCallback(202, "nav:ai")))  # type: ignore[arg-type]
+        assert any("ИИ и настройки" in t for t, _ in edits)
 
         rec = tg_bot._save_owner_rule("Не давай скидку без согласования")
         rules_kb = tg_bot._build_rules_keyboard()

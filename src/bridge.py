@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from aiogram.enums import ParseMode
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from funpaybotengine.types.enums import OrderStatus
 
 from src.config import Settings
 from src.memory_store import MemoryStore, VipRentalRecord, VipServerRecord
@@ -840,3 +841,108 @@ class FunPayTelegramBridge:
             return updated, True, res.detail
         updated = self.store.update_vip_rental(rental.id, status="revoke_failed", last_error=res.detail)
         return updated, False, res.detail
+
+    async def broadcast_confirm_reminders(self) -> dict[str, Any]:
+        """Remind buyers whose VIP rental already expired/finished to confirm their unconfirmed PAID FunPay orders."""
+        if self._fp_bot is None:
+            raise RuntimeError("FunPay-бот сейчас не подключён.")
+        sales = await self._fp_bot.get_sales()
+        orders = getattr(sales, "orders", None) or []
+        now = time.time()
+        servers = {s.id: s for s in self.store.list_vip_servers()}
+
+        sent_items: list[str] = []
+        failed_items: list[str] = []
+        skipped_busy = 0
+        skipped_reminded = 0
+
+        for o in orders:
+            st = getattr(o, "status", None)
+            if st != OrderStatus.PAID and "PAID" not in str(st):
+                continue
+            oid = str(getattr(o, "id", "") or "").strip()
+            if not oid:
+                continue
+            buyer_name = str(getattr(getattr(o, "counterparty", None), "username", "") or "Покупатель")
+            title = str(getattr(o, "title", "") or "")
+
+            last_rem_raw = self.store.get_setting(f"confirm_reminded_order_{oid}", "").strip()
+            last_rem = float(last_rem_raw) if last_rem_raw.replace(".", "", 1).isdigit() else 0.0
+            if last_rem and (now - last_rem) < 12 * 3600:
+                skipped_reminded += 1
+                continue
+
+            rental = self.store.get_vip_rental_by_order(oid)
+            if rental is None:
+                merged_id = self.store.get_setting(f"vip_merged_order_{oid}", "").strip()
+                if merged_id.isdigit():
+                    rental = self.store.get_vip_rental_by_id(int(merged_id))
+
+            chat_id = ""
+            srv_name = "VIP"
+            bonus_ok = False
+            eligible = False
+
+            if rental is not None:
+                srv = servers.get(rental.server_id)
+                srv_name = srv.name if srv else "VIP"
+                chat_id = str(rental.buyer_chat_id or "")
+                if rental.status in {"queued", "waiting_nick", "pending_manual"}:
+                    skipped_busy += 1
+                    continue
+                if rental.status == "active" and (rental.expires_at is None or rental.expires_at > now):
+                    skipped_busy += 1
+                    continue
+                eligible = True
+                bonus_ok = not rental.review_bonus_granted and self.vip.get_review_bonus_hours() > 0
+            elif "vip" in title.lower() or "вип" in title.lower() or "приват" in title.lower():
+                # Fallback for pre-DB historical orders: only remind if FunPay chat literally shows expiry notice!
+                if callable(getattr(self._fp_bot, "get_order_page", None)) and callable(getattr(self._fp_bot, "get_chat_history", None)):
+                    try:
+                        page = await self._fp_bot.get_order_page(oid)
+                        cid = getattr(getattr(page, "chat", None), "id", None)
+                        if cid:
+                            await asyncio.sleep(0.4)
+                            hist = await self._fp_bot.get_chat_history(cid)
+                            for m in reversed(hist or []):
+                                m_txt = str(getattr(m, "text", "") or "")
+                                if "Время аренды VIP-сервера" in m_txt and "закончилось" in m_txt:
+                                    eligible = True
+                                    chat_id = str(cid)
+                                    bonus_ok = self.vip.get_review_bonus_hours() > 0
+                                    break
+                        await asyncio.sleep(0.4)
+                    except Exception as exc:
+                        logger.debug("Confirm reminder history lookup skipped for %s: %s", oid, exc)
+
+            if not eligible:
+                skipped_busy += 1
+                continue
+            if not chat_id:
+                failed_items.append(f"#{oid} ({buyer_name}: нет chat_id)")
+                continue
+
+            bonus_h = self.vip.get_review_bonus_hours()
+            bonus_line = (
+                f"\n🎁 При желании за честный отзыв 5★ бот автоматически добавит ещё +{format_duration_human(bonus_h)}!"
+                if bonus_ok and bonus_h > 0
+                else ""
+            )
+            msg = (
+                f"👋 Здравствуйте! Время аренды VIP-сервера «{srv_name}» по заказу #{oid} уже завершилось.\n"
+                f"✅ Если всё прошло отлично, пожалуйста, подтвердите выполнение заказа на FunPay!{bonus_line}"
+            )
+            ok = await self.send_funpay_bot_message(chat_id, msg)
+            if ok:
+                self.store.set_setting(f"confirm_reminded_order_{oid}", str(int(now)))
+                sent_items.append(f"#{oid} · {buyer_name} ({srv_name})")
+            else:
+                failed_items.append(f"#{oid} ({buyer_name})")
+            await asyncio.sleep(0.55)
+
+        return {
+            "sent": sent_items,
+            "failed": failed_items,
+            "skipped_busy": skipped_busy,
+            "skipped_reminded": skipped_reminded,
+        }

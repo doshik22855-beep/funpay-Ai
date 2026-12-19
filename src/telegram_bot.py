@@ -386,6 +386,7 @@ class TelegramAssistantBot:
                     InlineKeyboardButton(text="⚡ Авто-фичи", callback_data="fp:auto_menu"),
                     InlineKeyboardButton(text="👥 Клиенты", callback_data="fp:memories"),
                 ],
+                [InlineKeyboardButton(text="✅ Попросить подтвердить заказы", callback_data="vip:remind_confirm")],
                 [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="nav:home")],
             ]
         )
@@ -608,6 +609,7 @@ class TelegramAssistantBot:
                 ],
                 [
                     InlineKeyboardButton(text="👥 Вкл. Friends Allowed везде", callback_data="vip:enable_friends_all"),
+                    InlineKeyboardButton(text="✅ Попросить подтвердить", callback_data="vip:remind_confirm"),
                 ],
                 [
                     InlineKeyboardButton(text="🧪 Тест выдачи (по нику)", callback_data="vip:test_prompt"),
@@ -2130,6 +2132,53 @@ class TelegramAssistantBot:
                 text, kb = self._render_vip_rental_detail(rid)
                 await self._safe_edit(callback, text, kb)
                 await callback.answer("Отмечено как завершённое")
+                return
+            if data == "vip:remind_confirm":
+                await callback.answer("⏳ Проверяю неподтверждённые VIP-заказы...")
+                await self._safe_edit(
+                    callback,
+                    "⏳ <b>Рассылка напоминаний о подтверждении</b>\n\n"
+                    "<i>Проверяю заказы на FunPay, где время VIP уже закончилось, но покупатель ещё не нажал «Подтвердить»...</i>",
+                    InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="vip:home")]]),
+                )
+                try:
+                    stats = await self.bridge.broadcast_confirm_reminders()
+                except Exception as exc:
+                    await self._safe_edit(
+                        callback,
+                        f"❌ Не удалось сделать рассылку: {html.escape(str(exc))}",
+                        InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К VIP-панели", callback_data="vip:home")]]),
+                    )
+                    return
+                sent_list = stats["sent"]
+                failed_list = stats["failed"]
+                sent_txt = (
+                    "\n• " + "\n• ".join(html.escape(x) for x in sent_list[:20])
+                    if sent_list
+                    else "\n<i>Подходящих неподтверждённых заказов пока нет.</i>"
+                )
+                fail_txt = (
+                    "\n\n⚠️ Ошибки отправки:\n• " + "\n• ".join(html.escape(x) for x in failed_list[:10])
+                    if failed_list
+                    else ""
+                )
+                report = (
+                    "✅ <b>Рассылка просьб подтвердить заказ завершена!</b>\n\n"
+                    f"📨 Отправлено: <b>{len(sent_list)}</b>\n"
+                    f"⏳ Пропущено (ещё играют / в очереди): <b>{stats['skipped_busy']}</b>\n"
+                    f"🔁 Уже напоминали (&lt;12ч): <b>{stats['skipped_reminded']}</b>\n\n"
+                    f"<b>Кому написали:</b>{sent_txt}{fail_txt}"
+                )
+                await self._safe_edit(
+                    callback,
+                    report,
+                    InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [InlineKeyboardButton(text="🎮 К VIP-панели", callback_data="vip:home")],
+                            [InlineKeyboardButton(text="🛒 Пульт FunPay", callback_data="nav:fp")],
+                        ]
+                    ),
+                )
                 return
 
         await callback.answer()

@@ -1845,3 +1845,114 @@ def test_exhaustive_edge_cases_refund_variants_memory_guard_and_link_commands(tm
     asyncio.run(_run())
     store.close()
 
+
+def test_tg_confirm_order_reminder_broadcast(tmp_path: Path) -> None:
+    """Verify confirm-order broadcast only messages unconfirmed expired orders, never active/queued, and skips 12h duplicates."""
+    from types import SimpleNamespace
+    from funpaybotengine.types.enums import OrderStatus
+    from src.ai_client import AIResponse
+    from src.assistant import FunPayAIAssistant
+    from src.bridge import FunPayTelegramBridge
+    from src.telegram_bot import TelegramAssistantBot
+
+    base = _make_settings(tmp_path)
+    settings = Settings(**{**base.__dict__, "dry_run": False})
+    store = MemoryStore(settings.memory_db_path)
+
+    class _NoopAI:
+        async def complete(self, messages, **kwargs):
+            return AIResponse(text="ok", model="fake")
+
+    assistant = FunPayAIAssistant(settings, store, _NoopAI())  # type: ignore[arg-type]
+    bridge = FunPayTelegramBridge(settings, store)
+    tg = TelegramAssistantBot(settings, assistant, bridge=bridge)
+
+    srv = store.create_or_update_vip_server(name="Fisch", access_mode="link", invite_link="https://www.roblox.com/share?code=X1")
+    # 1. Expired PAID rental -> SHOULD be reminded
+    store.create_vip_rental(
+        order_id="ORD_EXP1",
+        server_id=srv.id,
+        offer_id=1,
+        buyer_name="BuyerExp",
+        buyer_chat_id="101",
+        access_mode="link",
+        duration_hours=1.0,
+        status="expired",
+        started_at=time.time() - 7200,
+        expires_at=time.time() - 3600,
+    )
+    # 2. Active PAID rental -> MUST NOT be reminded
+    store.create_vip_rental(
+        order_id="ORD_ACT1",
+        server_id=srv.id,
+        offer_id=1,
+        buyer_name="BuyerAct",
+        buyer_chat_id="102",
+        access_mode="link",
+        duration_hours=1.0,
+        status="active",
+        started_at=time.time() - 300,
+        expires_at=time.time() + 3300,
+    )
+    # 3. Queued PAID rental -> MUST NOT be reminded
+    store.create_vip_rental(
+        order_id="ORD_QUE1",
+        server_id=srv.id,
+        offer_id=1,
+        buyer_name="BuyerQue",
+        buyer_chat_id="103",
+        access_mode="link",
+        duration_hours=1.0,
+        status="queued",
+    )
+
+    sent_fp: list[tuple[object, str]] = []
+
+    class _ConfirmBot:
+        async def get_sales(self):
+            return SimpleNamespace(
+                orders=[
+                    SimpleNamespace(id="ORD_EXP1", status=OrderStatus.PAID, title="VIP Fisch 1ч", counterparty=SimpleNamespace(username="BuyerExp")),
+                    SimpleNamespace(id="ORD_ACT1", status=OrderStatus.PAID, title="VIP Fisch 1ч", counterparty=SimpleNamespace(username="BuyerAct")),
+                    SimpleNamespace(id="ORD_QUE1", status=OrderStatus.PAID, title="VIP Fisch 1ч", counterparty=SimpleNamespace(username="BuyerQue")),
+                    SimpleNamespace(id="ORD_OLD_CHAT", status=OrderStatus.PAID, title="VIP YBA 10ч", counterparty=SimpleNamespace(username="OldExp")),
+                    SimpleNamespace(id="ORD_DONE", status=OrderStatus.COMPLETED, title="VIP Fisch 1ч", counterparty=SimpleNamespace(username="DoneBuyer")),
+                ]
+            )
+
+        async def get_order_page(self, order_id: str):
+            return SimpleNamespace(chat=SimpleNamespace(id=104))
+
+        async def get_chat_history(self, chat_id: int):
+            return [SimpleNamespace(text="⏱ Время аренды VIP-сервера «YBA» по заказу #ORD_OLD_CHAT закончилось, доступ закрыт.")]
+
+        async def send_message(self, chat_id, text: str):
+            sent_fp.append((chat_id, text))
+            return SimpleNamespace(id=500 + len(sent_fp))
+
+    bridge.attach_funpay_bot(_ConfirmBot())  # type: ignore[arg-type]
+
+    # Verify TG keyboards expose the confirm-reminder button
+    _, vip_kb = tg._render_vip_home()
+    fp_kb = tg._build_fp_keyboard()
+    assert any(btn.callback_data == "vip:remind_confirm" for row in vip_kb.inline_keyboard for btn in row)
+    assert any(btn.callback_data == "vip:remind_confirm" for row in fp_kb.inline_keyboard for btn in row)
+
+    async def _run() -> None:
+        res1 = await bridge.broadcast_confirm_reminders()
+        assert len(res1["sent"]) == 2
+        assert res1["skipped_busy"] == 2
+        assert len(sent_fp) == 2
+        assert any(cid == 101 and "#ORD_EXP1" in txt and "подтвердите" in txt for cid, txt in sent_fp)
+        assert any(cid == 104 and "#ORD_OLD_CHAT" in txt and "подтвердите" in txt for cid, txt in sent_fp)
+        assert all(cid not in (102, 103) for cid, _ in sent_fp)
+
+        # Second click right away skips already-reminded orders (zero spam!)
+        res2 = await bridge.broadcast_confirm_reminders()
+        assert len(res2["sent"]) == 0
+        assert res2["skipped_reminded"] == 2
+        assert len(sent_fp) == 2
+
+    asyncio.run(_run())
+    store.close()
+

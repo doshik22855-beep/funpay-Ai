@@ -866,6 +866,23 @@ class MemoryStore:
                 return False
             raise
 
+    def list_recent_sales_for_buyer(self, buyer_name: str, *, limit: int = 8) -> list[dict[str, Any]]:
+        """List recent FunPay sales matching `buyer_name` (newest first)."""
+        clean_name = (buyer_name or "").strip().lower()
+        if not clean_name:
+            return []
+        rows = self._fetchall(
+            """
+            SELECT order_id, buyer_name, title, total_value, currency, created_at
+            FROM sales_events
+            WHERE LOWER(buyer_name) = ?
+            ORDER BY created_at DESC
+            LIMIT ?;
+            """,
+            (clean_name, max(1, int(limit))),
+        )
+        return [dict(r) for r in rows]
+
     def get_period_stats(self, hours: int = 24) -> PeriodStats:
         """Compute FunPay activity and sales summary over the last N hours."""
         since = time.time() - (max(1, hours) * 3600)

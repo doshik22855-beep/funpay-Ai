@@ -145,32 +145,50 @@ class FunPayAIAssistant:
         self.ai = ai_client
         self.memory = memory_engine or SmartMemoryEngine(store, ai_client)
 
-    def _build_chat_vip_context(self, chat_id: str) -> str:
-        if not chat_id:
-            return ""
-        rentals = self.store.list_vip_rentals_by_chat(
-            chat_id,
-            statuses=("active", "queued", "waiting_nick", "pending_manual"),
-        )
-        if not rentals:
-            return ""
-        servers = {s.id: s for s in self.store.list_vip_servers()}
+    def _build_chat_vip_context(self, chat_id: str, buyer_name: str = "") -> str:
         lines: list[str] = []
-        for r in rentals:
-            srv = servers.get(r.server_id)
-            sname = srv.name if srv else f"#{r.server_id}"
-            members = self.store.list_vip_rental_members(r.id)
-            nicks = [n for n in [r.roblox_username, *(m.roblox_username for m in members)] if n]
-            nick_s = ", ".join(nicks) if nicks else "пока не указан"
-            dur = format_duration_human(r.duration_hours)
-            if r.status == "active":
-                lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, АКТИВЕН до {format_expiry_msk(r.expires_at)}): VIP {sname} ({dur}), ники: {nick_s}")
-            elif r.status == "queued":
-                lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, В ОЧЕРЕДИ): VIP {sname} ({dur}), ники: {nick_s}")
-            elif r.status == "waiting_nick":
-                lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ЖДЁМ НИК): VIP {sname} ({dur})")
-            else:
-                lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, НА ПОДТВЕРЖДЕНИИ): VIP {sname} ({dur}), ники: {nick_s}")
+        seen_orders: set[str] = set()
+        if chat_id:
+            rentals = self.store.list_vip_rentals_by_chat(chat_id)
+            if rentals:
+                servers = {s.id: s for s in self.store.list_vip_servers()}
+                # Keep active/queued/pending first + most recent finished ones (up to 6 total)
+                ordered = sorted(
+                    rentals,
+                    key=lambda r: (
+                        0 if r.status in {"active", "queued", "waiting_nick", "pending_manual"} else 1,
+                        -r.id,
+                    ),
+                )[:6]
+                for r in ordered:
+                    seen_orders.add(r.order_id)
+                    srv = servers.get(r.server_id)
+                    sname = srv.name if srv else f"#{r.server_id}"
+                    members = self.store.list_vip_rental_members(r.id)
+                    nicks = [n for n in [r.roblox_username, *(m.roblox_username for m in members)] if n]
+                    nick_s = ", ".join(nicks) if nicks else "по ссылке"
+                    dur = format_duration_human(r.duration_hours)
+                    if r.status == "active":
+                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, АКТИВЕН до {format_expiry_msk(r.expires_at)}): VIP {sname} ({dur}), доступ: {nick_s}")
+                    elif r.status == "queued":
+                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, В ОЧЕРЕДИ): VIP {sname} ({dur}), доступ: {nick_s}")
+                    elif r.status == "waiting_nick":
+                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ЖДЁМ НИК): VIP {sname} ({dur})")
+                    elif r.status == "pending_manual":
+                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, НА ПОДТВЕРЖДЕНИИ): VIP {sname} ({dur}), доступ: {nick_s}")
+                    elif r.status == "refunded":
+                        lines.append(f"- Заказ #{r.order_id} (ВОЗВРАЩЁН): VIP {sname} ({dur})")
+                    else:
+                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ЗАВЕРШЁН {format_expiry_msk(r.expires_at)}): VIP {sname} ({dur})")
+
+        if buyer_name:
+            for s in self.store.list_recent_sales_for_buyer(buyer_name, limit=6):
+                oid = str(s.get("order_id") or "")
+                if not oid or oid in seen_orders:
+                    continue
+                seen_orders.add(oid)
+                stitle = str(s.get("title") or "Заказ")
+                lines.append(f"- Заказ #{oid} (ОПЛАЧЕН НА FUNPAY): {stitle}")
         return "\n".join(lines)
 
     def _build_system_prompt(
@@ -192,7 +210,7 @@ class FunPayAIAssistant:
         if vip_occupancy:
             parts.append(f"=== Текущая занятость VIP-серверов прямо сейчас ===\n{vip_occupancy}")
 
-        chat_orders = self._build_chat_vip_context(chat_id)
+        chat_orders = self._build_chat_vip_context(chat_id, buyer_name=buyer_name)
         if chat_orders:
             parts.append(f"=== Заказы и VIP-аренды этого покупателя в текущем чате ===\n{chat_orders}")
 

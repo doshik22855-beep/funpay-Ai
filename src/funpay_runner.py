@@ -72,6 +72,34 @@ _SYSTEM_NOTIFICATION_PATTERNS = (
 )
 
 
+_PAID_NOTICE_RE = re.compile(
+    r"(?:покупатель|buyer)\s+.+\s+(?:оплатил|paid\s+for)\s+заказ\s+#?([A-Z0-9]{5,14})",
+    re.IGNORECASE,
+)
+_PAYMENT_CLAIM_RE = re.compile(
+    r"(?:я\s+(?:уже\s+)?(?:оплатил|купил|заказал|перев[её]л)|оплатил\b|оплата\s+прошла|заказ\s+#[A-Z0-9]{5,14}|деньги\s+списал|чек\b|так\s+я\s+купил)",
+    re.IGNORECASE,
+)
+
+
+def _is_verified_system_sender(
+    message: Message,
+    sender_id: int | None = None,
+    sender_username: str = "",
+) -> bool:
+    """True only when FunPay itself (not a buyer faking text) sent the system message."""
+    meta = getattr(message, "meta", None)
+    if meta is not None and getattr(meta, "type", MessageType.NON_SYSTEM) != MessageType.NON_SYSTEM:
+        return True
+    sid = message.sender_id if sender_id is None else sender_id
+    uname = (sender_username or getattr(message, "sender_username", "") or "").strip().lower()
+    if sid == 0 or uname == "funpay":
+        return True
+    badge = getattr(message, "badge", None)
+    badge_text = str(getattr(badge, "text", badge) or "").strip().lower()
+    return any(tag in badge_text for tag in ("оповещ", "system", "notif"))
+
+
 def _is_system_funpay_notification(
     message: Message,
     sender_id: int | None = None,
@@ -168,6 +196,7 @@ class FunPayBotRunner:
         self._offer_details_cache: dict[int, tuple[float, list[str]]] = {}
         self._last_reconcile_ts: float = 0.0
         self._reconcile_backoff_until: float = 0.0
+        self._last_claim_sync_ts: float = 0.0
         if bridge is not None:
             bridge.register_batch_canceller(self.cancel_chat_batch)
 
@@ -677,6 +706,118 @@ class FunPayBotRunner:
             await asyncio.sleep(0.6)
         return recovered
 
+    async def _catchup_order_by_id(
+        self,
+        bot: Bot,
+        order_id: str,
+        *,
+        chat_id: int | str | None = None,
+    ) -> bool:
+        """Fetch and deliver a specific order ID from a verified FunPay payment alert."""
+        oid = (order_id or "").strip().upper()
+        if not oid:
+            return False
+        if self.vip.store.get_vip_rental_by_order(oid) is not None:
+            return False
+        if self.assistant.store.get_setting(f"vip_merged_order_{oid}"):
+            return False
+        # Give native NewSaleEvent ~1.5s to process first so we don't duplicate
+        await asyncio.sleep(1.5)
+        if self.vip.store.get_vip_rental_by_order(oid) is not None or self.assistant.store.get_setting(f"vip_merged_order_{oid}"):
+            return False
+        getter = getattr(bot, "get_order_page", None)
+        if not callable(getter):
+            return False
+        try:
+            page = await getter(oid)
+        except Exception as exc:
+            logger.debug("System-alert order catchup %s failed: %s", oid, exc)
+            return False
+        if page is None:
+            return False
+        cp = getattr(page, "counterparty", None) or getattr(page, "buyer", None)
+        data = getattr(page, "data", None) or {}
+        short_d = str(getattr(page, "short_description", "") or data.get("краткое описание") or "")
+        cat = str(data.get("категория") or "")
+        title = short_d or cat or f"Заказ #{oid}"
+        preview = type(
+            "_AlertPreview",
+            (),
+            {
+                "id": oid,
+                "title": title,
+                "counterparty": cp,
+                "total": None,
+            },
+        )()
+        page_chat = getattr(getattr(page, "chat", None), "id", None) or chat_id
+        return await self._process_sale_preview(preview, bot, event_chat_id=page_chat)
+
+    async def _sync_chat_recent_sales(
+        self,
+        bot: Bot,
+        *,
+        chat_key: str,
+        buyer_name: str,
+        msg_text: str = "",
+    ) -> bool:
+        """On explicit payment claims (`я оплатил`), verify live FunPay sales so AI never misses paid orders."""
+        now = time.time()
+        if now < self._reconcile_backoff_until or (now - self._last_claim_sync_ts) < 8.0:
+            return False
+        getter = getattr(bot, "get_sales", None)
+        if not callable(getter):
+            return False
+        self._last_claim_sync_ts = now
+        try:
+            sales = await getter()
+        except Exception as exc:
+            if "429" in str(exc):
+                self._reconcile_backoff_until = time.time() + 180.0
+            logger.debug("Payment claim sales check failed: %s", exc)
+            return False
+
+        clean_buyer = (buyer_name or "").strip().lower()
+        m_oid = re.search(r"#([A-Z0-9]{5,14})", msg_text or "", re.IGNORECASE)
+        mentioned_oid = m_oid.group(1).upper() if m_oid else ""
+        delivered_vip_now = False
+
+        for o in (getattr(sales, "orders", None) or [])[:25]:
+            oid = str(getattr(o, "id", "") or "").strip()
+            if not oid:
+                continue
+            cp = getattr(o, "counterparty", None)
+            o_buyer = str(getattr(cp, "username", "") or "").strip().lower()
+            if not ((clean_buyer and o_buyer == clean_buyer) or (mentioned_oid and oid.upper() == mentioned_oid)):
+                continue
+
+            o_title = str(getattr(o, "title", "") or "")
+            o_total = getattr(o, "total", None)
+            o_val = getattr(o_total, "value", None)
+            o_cur = str(getattr(o_total, "character", "₽") or "₽")
+            self.assistant.store.record_sale(
+                order_id=oid,
+                buyer_name=str(getattr(cp, "username", "") or buyer_name),
+                title=o_title,
+                total_value=float(o_val) if isinstance(o_val, (int, float)) else None,
+                currency=o_cur,
+            )
+
+            if (
+                getattr(o, "status", None) == OrderStatus.PAID
+                and self.vip.store.get_vip_rental_by_order(oid) is None
+                and not self.assistant.store.get_setting(f"vip_merged_order_{oid}")
+            ):
+                t_low = o_title.lower()
+                if "vip" in t_low or "вип" in t_low or "приват" in t_low:
+                    try:
+                        cid_arg: int | str = int(chat_key) if str(chat_key).isdigit() else chat_key
+                        if await self._process_sale_preview(o, bot, event_chat_id=cid_arg):
+                            delivered_vip_now = True
+                    except Exception as exc:
+                        logger.debug("Payment claim VIP catchup failed for %s: %s", oid, exc)
+        return delivered_vip_now
+
     async def _fetch_order_page_safe(self, event: object, bot: Bot, order_id: str) -> object | None:
         """Fetch OrderPage via event method if present (NewReviewEvent) or `bot.get_order_page(order_id)`."""
         getter = getattr(event, "get_order_page", None)
@@ -982,6 +1123,15 @@ class FunPayBotRunner:
                         )
                     return
 
+            if not paused and combined_text and _PAYMENT_CLAIM_RE.search(combined_text):
+                if await self._sync_chat_recent_sales(
+                    bot,
+                    chat_key=chat_key,
+                    buyer_name=buyer_name,
+                    msg_text=combined_text,
+                ):
+                    return
+
             if paused or takeover_rem > 0:
                 self.assistant.store.upsert_buyer(
                     buyer_key,
@@ -1110,6 +1260,10 @@ class FunPayBotRunner:
             return
 
         if _is_system_funpay_notification(message, msg_text=msg_text):
+            if msg_text and _is_verified_system_sender(message):
+                m_paid = _PAID_NOTICE_RE.search(msg_text)
+                if m_paid:
+                    self._spawn_bg(self._catchup_order_by_id(bot, m_paid.group(1), chat_id=message.chat_identifier))
             logger.debug("Skipping FunPay system notification in chat %s: %s", message.chat_identifier, msg_text[:80])
             return
 
@@ -1124,6 +1278,10 @@ class FunPayBotRunner:
 
         sender_id, sender_username = await self._resolve_sender(bot, message)
         if _is_system_funpay_notification(message, sender_id, sender_username, msg_text):
+            if msg_text and _is_verified_system_sender(message, sender_id, sender_username):
+                m_paid = _PAID_NOTICE_RE.search(msg_text)
+                if m_paid:
+                    self._spawn_bg(self._catchup_order_by_id(bot, m_paid.group(1), chat_id=message.chat_identifier))
             logger.debug("Skipping FunPay notification after sender resolution in chat %s", message.chat_identifier)
             return
         if await bot.storage.is_message_sent_by_bot(message.id):
@@ -1199,6 +1357,10 @@ class FunPayBotRunner:
                 "пустой или почти",
                 "13:10",
                 "рабочее время",
+                "через друзей",
+                "простенький скрипт",
+                "скрипт на python",
+                "скрипт на пайтон",
             )
         )
         if purged:

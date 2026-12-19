@@ -1538,3 +1538,93 @@ def test_link_first_auto_regen_eviction_catchup_and_no_ghost_bonus(tmp_path: Pat
     asyncio.run(_run())
     store.close()
 
+
+def test_payment_claim_sync_and_prompt_order_visibility(tmp_path: Path) -> None:
+    """Verify AI prompt sees all paid orders (VIP + non-VIP + finished) and payment claims verify live sales."""
+    from types import SimpleNamespace
+    from funpaybotengine.types.enums import MessageType, OrderStatus
+    from src.ai_client import AIResponse
+    from src.assistant import FunPayAIAssistant
+    from src.bridge import FunPayTelegramBridge
+    from src.funpay_runner import FunPayBotRunner, _is_verified_system_sender
+
+    base = _make_settings(tmp_path)
+    settings = Settings(**{**base.__dict__, "dry_run": False, "debounce_seconds": 0.05})
+    store = MemoryStore(settings.memory_db_path)
+
+    captured_prompts: list[str] = []
+
+    class _PromptSpyAI:
+        async def complete(self, messages, **kwargs):
+            sys_txt = str(messages[0].get("content", "")) if messages else ""
+            if "Верни СТРОГО валидный JSON" in sys_txt:
+                return AIResponse(text='{"operations": []}', model="fake")
+            captured_prompts.append(sys_txt)
+            return AIResponse(text="Вижу ваш оплаченный заказ!", model="fake")
+
+    assistant = FunPayAIAssistant(settings, store, _PromptSpyAI())  # type: ignore[arg-type]
+    bridge = FunPayTelegramBridge(settings, store)
+    runner = FunPayBotRunner(settings, assistant, bridge=bridge)
+    runner._last_counterparties_sync = time.time() + 9999
+
+    # 1. Verify system sender spoofing check
+    spoof_msg = SimpleNamespace(sender_id=9999, sender_username="Scammer", badge=None, meta=SimpleNamespace(type=MessageType.NON_SYSTEM))
+    real_sys = SimpleNamespace(sender_id=0, sender_username="FunPay", badge=None, meta=SimpleNamespace(type=MessageType.NON_SYSTEM))
+    assert _is_verified_system_sender(spoof_msg) is False  # type: ignore[arg-type]
+    assert _is_verified_system_sender(real_sys) is True  # type: ignore[arg-type]
+
+    # 2. Buyer has a non-VIP paid order + writes "я оплатил" -> runner syncs sales & AI prompt sees it!
+    class _FakeStorage:
+        async def is_message_sent_by_bot(self, msg_id: int) -> bool:
+            return False
+
+    sent_fp: list[tuple[object, str]] = []
+
+    class _SalesBot:
+        initialized = True
+        userid = 999
+        username = "NFDOJFDSFI"
+        storage = _FakeStorage()
+
+        async def get_sales(self):
+            return SimpleNamespace(
+                orders=[
+                    SimpleNamespace(
+                        id="ORD_NONVIP1",
+                        status=OrderStatus.PAID,
+                        title="💜 Фиолетовый декодер | Любой сервер",
+                        counterparty=SimpleNamespace(id=7001, username="DecoBuyer"),
+                        total=SimpleNamespace(value=78.84, character="₽"),
+                    )
+                ]
+            )
+
+        async def send_message(self, chat_id, text: str):
+            sent_fp.append((chat_id, text))
+            return SimpleNamespace(id=1001)
+
+    async def _run() -> None:
+        m = SimpleNamespace(
+            message=SimpleNamespace(
+                id=701,
+                chat_id=7001,
+                chat_identifier=7001,
+                chat_name="users-999-7001",
+                sender_id=7001,
+                sender_username="DecoBuyer",
+                text="Я оплатил заказ #ORD_NONVIP1",
+                image_url=None,
+                meta=SimpleNamespace(type=MessageType.NON_SYSTEM),
+            )
+        )
+        await runner.on_new_message(m, _SalesBot())  # type: ignore[arg-type]
+        await asyncio.sleep(0.15)
+        assert len(captured_prompts) == 1
+        assert "ORD_NONVIP1" in captured_prompts[0]
+        assert "ОПЛАЧЕН НА FUNPAY" in captured_prompts[0]
+        assert "сделать простенький скрипт на Python" in captured_prompts[0]
+        assert any(cid == 7001 for cid, _ in sent_fp)
+
+    asyncio.run(_run())
+    store.close()
+

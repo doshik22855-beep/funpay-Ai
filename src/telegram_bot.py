@@ -823,6 +823,7 @@ class TelegramAssistantBot:
             "expired": "⏹",
             "revoke_failed": "⚠️",
             "revoked": "⛔",
+            "refunded": "💸",
         }
         lines = [title + "\n"]
         rows: list[list[InlineKeyboardButton]] = []

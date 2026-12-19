@@ -54,6 +54,17 @@ _FRIEND_ADD_RE = re.compile(
     re.IGNORECASE,
 )
 
+_REFUND_REQ_RE = re.compile(
+    r"(?:возврат\w*|маниб[еэ]к\w*|верни(?:те)?\s*(?:деньг\w*|оплат\w*|средств\w*)|"
+    r"отмен(?:и|ить|а)\s*(?:заказ\w*|аренд\w*|очеред\w*)?|не\s+хочу\s+ждать|ждать\s+не\s+буду|refund)",
+    re.IGNORECASE,
+)
+
+
+def is_refund_request_text(text: str) -> bool:
+    """Detect explicit buyer requests to cancel / refund an order."""
+    return bool(text and _REFUND_REQ_RE.search(text))
+
 _STOP_WORDS = {
     "roblox",
     "funpay",
@@ -300,8 +311,9 @@ def extract_roblox_username_candidates(text: str) -> list[str]:
     """Extract likely Roblox usernames from buyer message text, prioritized."""
     if not text:
         return []
-    # Strip URLs so share links or domains aren't misread as nicknames.
+    # Strip URLs so share links or domains aren't misread as nicknames, and fix `@ nick` typos.
     cleaned = re.sub(r"https?://\S+", " ", text)
+    cleaned = re.sub(r"@\s+", "@", cleaned)
     seen: set[str] = set()
     ordered: list[str] = []
 
@@ -1564,14 +1576,25 @@ class RobloxVipService:
                 q_server = self.store.get_vip_server(queued.server_id)
                 if q_server is None:
                     return None
-                q_user = await self.client.resolve_from_message(text)
-                if q_user is None:
+                q_users = await self.client.resolve_many_from_message(text, limit=MAX_PLAYERS_PER_RENTAL)
+                if not q_users:
                     return None
+                q_user = q_users[0]
                 updated_q = self.store.update_vip_rental(
                     queued.id,
                     roblox_username=q_user.username,
                     roblox_user_id=q_user.user_id,
                 )
+                extra_names: list[str] = []
+                for friend in q_users[1:]:
+                    if friend.user_id != q_user.user_id:
+                        self.store.add_vip_rental_member(
+                            queued.id,
+                            friend.username,
+                            friend.user_id,
+                            status="queued",
+                        )
+                        extra_names.append(friend.username)
                 busy = self.store.get_server_busy_rental(q_server.id, exclude_chat_id=chat_id)
                 if busy is not None:
                     busy_phrase, ahead = _format_busy_eta_phrase(
@@ -1584,18 +1607,62 @@ class RobloxVipService:
                 else:
                     busy_phrase = "совсем скоро"
                     q_pos = 1
+                nicks_lbl = ", ".join([q_user.username, *extra_names])
+                saved_prefix = (
+                    f"✅ Ники ({nicks_lbl}) сохранены в очередь (№{q_pos})!"
+                    if extra_names
+                    else f"✅ Ник {q_user.username} сохранён в очередь (№{q_pos})!"
+                )
                 return {
                     "handled": True,
                     "rental": updated_q,
                     "server": q_server,
                     "buyer_message": (
-                        f"✅ Ник {q_user.username} сохранён в очередь (№{q_pos})!\n"
+                        f"{saved_prefix}\n"
                         f"⏳ Сервер «{q_server.name}» пока занят {busy_phrase} — как только дойдёт ваша очередь, "
                         f"бот сам откроет доступ на {format_duration_human(queued.duration_hours)} и запустит таймер."
                     ),
-                    "admin_notice": f"📝 Игрок {q_user.username} указал ник для очереди №{q_pos} на «{q_server.name}».",
+                    "admin_notice": f"📝 Игрок {nicks_lbl} указал ники для очереди №{q_pos} на «{q_server.name}».",
                     "needs_manual": False,
                 }
+
+            # If queued buyer already set main nick and now sends friend nick(s) like `@ dack6754`
+            all_queued = self.store.list_vip_rentals_by_chat(chat_id, statuses=("queued",))
+            if all_queued and _looks_like_friend_add_message(text):
+                q_rec = all_queued[-1]
+                q_srv = self.store.get_vip_server(q_rec.server_id)
+                if q_srv is not None:
+                    existing_m = self.store.list_vip_rental_members(q_rec.id)
+                    used_ids = {m.roblox_user_id for m in existing_m}
+                    if q_rec.roblox_user_id is not None:
+                        used_ids.add(q_rec.roblox_user_id)
+                    slots_left = MAX_PLAYERS_PER_RENTAL - (1 + len(existing_m))
+                    q_users = await self.client.resolve_many_from_message(text, limit=MAX_PLAYERS_PER_RENTAL)
+                    new_friends = [u for u in q_users if u.user_id not in used_ids][: max(0, slots_left)]
+                    if new_friends:
+                        for nf in new_friends:
+                            self.store.add_vip_rental_member(q_rec.id, nf.username, nf.user_id, status="queued")
+                        total_q = 1 + len(existing_m) + len(new_friends)
+                        return {
+                            "handled": True,
+                            "rental": q_rec,
+                            "server": q_srv,
+                            "buyer_message": (
+                                f"✅ Друг(и) {', '.join(u.username for u in new_friends)} добавлены в ваш заказ в очереди "
+                                f"на «{q_srv.name}» ({total_q}/{MAX_PLAYERS_PER_RENTAL}) — добавим всех сразу как освободится сервер!"
+                            ),
+                            "admin_notice": "",
+                            "needs_manual": False,
+                        }
+                    if q_users and slots_left <= 0:
+                        return {
+                            "handled": True,
+                            "rental": q_rec,
+                            "server": q_srv,
+                            "buyer_message": f"⛔ Лимит — {MAX_PLAYERS_PER_RENTAL} игрока (вы + {MAX_PLAYERS_PER_RENTAL - 1} друга), все слоты в очереди уже заняты!",
+                            "admin_notice": "",
+                            "needs_manual": False,
+                        }
 
             active = self.store.get_active_rental_by_chat(chat_id)
             if active is not None and _looks_like_friend_add_message(text):
@@ -1682,10 +1749,15 @@ class RobloxVipService:
                 username=queued.roblox_username,
                 display_name=queued.roblox_username,
             )
+            queued_members = [
+                RobloxUser(user_id=m.roblox_user_id, username=m.roblox_username, display_name=m.roblox_username)
+                for m in self.store.list_vip_rental_members(queued.id, statuses=("queued",))
+            ]
             return await self._fulfill_rental_for_user(
                 queued,
                 server,
                 user,
+                extra_users=queued_members,
                 prefix_line=f"🎉 Сервер «{server.name}» освободился — ваша очередь подошла!",
             )
 
@@ -1754,15 +1826,16 @@ class RobloxVipService:
                 rental = self.store.get_vip_rental_by_id(int(merged_id))
         if rental is None or rental.review_bonus_granted:
             return None
-        if rental.status == "waiting_nick" or rental.status == "pending_manual":
-            # Still mark bonus on the order by increasing duration before timer starts.
+        if rental.status in {"waiting_nick", "pending_manual", "queued"}:
+            # Mark bonus by increasing duration; timer starts when access is granted.
             updated = self.store.extend_vip_rental(rental.id, bonus_hours, mark_review_bonus=True)
+            total_lbl = format_duration_human(updated.duration_hours) if updated else format_duration_human(bonus_hours)
             return {
                 "rental": updated,
                 "bonus_hours": bonus_hours,
                 "chat_message": (
                     f"🎁 Спасибо за отзыв! Начислили +{format_duration_human(bonus_hours)} бонусного времени "
-                    f"к вашей аренде VIP!"
+                    f"(всего будет {total_lbl} — таймер пойдёт сразу после выдачи доступа)!"
                 ),
             }
 
@@ -2183,4 +2256,125 @@ class RobloxVipService:
                 removed += 1
             await asyncio.sleep(0.35)
         return {"checked": len(friend_ids), "removed": removed, "skipped": len(friend_ids) - len(stale)}
+
+    async def process_refund_request(
+        self,
+        *,
+        chat_id: str,
+        bot: Any,
+        dry_run: bool = False,
+    ) -> dict[str, Any] | None:
+        """Auto-refund unstarted VIP orders (`queued`/`waiting_nick`/`pending_manual`) and drop them from queue."""
+        rentals = self.store.list_vip_rentals_by_chat(
+            chat_id,
+            statuses=("queued", "waiting_nick", "pending_manual", "active"),
+        )
+        if not rentals:
+            return None
+
+        refundable = [
+            r for r in rentals
+            if r.status in {"queued", "waiting_nick", "pending_manual"} and r.started_at is None
+        ]
+        if not refundable:
+            active_r = next((r for r in rentals if r.status == "active"), None)
+            if active_r is not None:
+                srv = self.store.get_vip_server(active_r.server_id)
+                sname = srv.name if srv else f"#{active_r.server_id}"
+                return {
+                    "refunded": False,
+                    "already_active": True,
+                    "rental": active_r,
+                    "buyer_message": (
+                        f"Доступ к VIP-серверу «{sname}» по заказу #{active_r.order_id} уже был выдан, "
+                        "поэтому авто-возврат невозможен. Передал ваш запрос продавцу NFDOJFDSFI — он посмотрит детали."
+                    ),
+                    "admin_notice": (
+                        f"⚠️ <b>Запрос возврата на УЖЕ АКТИВНЫЙ VIP #{active_r.order_id}</b>\n"
+                        f"Сервер: <b>{sname}</b> · Игрок: <b>{active_r.roblox_username or active_r.buyer_name}</b>\n"
+                        f"<i>Бот авто-возврат не делал (доступ уже выдан) — проверьте вручную.</i>"
+                    ),
+                }
+            return None
+
+        servers = {s.id: s for s in self.store.list_vip_servers()}
+        refunded_ids: list[str] = []
+        failed_ids: list[str] = []
+        last_rec = refundable[-1]
+
+        for r in refundable:
+            srv = servers.get(r.server_id)
+            sname = srv.name if srv else f"#{r.server_id}"
+            ok = False
+            if dry_run:
+                ok = True
+            else:
+                try:
+                    already_refunded = False
+                    if hasattr(bot, "get_order_page"):
+                        page = await bot.get_order_page(r.order_id)
+                        st = str(getattr(page, "order_status", "") or "").upper()
+                        if "REFUNDED" in st or "CLOSED" in st:
+                            already_refunded = True
+                    if already_refunded:
+                        ok = True
+                    elif hasattr(bot, "refund"):
+                        ok = bool(await bot.refund(r.order_id))
+                except Exception as exc:
+                    logger.warning("Auto-refund failed for order %s: %s", r.order_id, exc)
+                    ok = False
+
+            if ok:
+                last_rec = self.store.update_vip_rental(
+                    r.id,
+                    status="refunded",
+                    last_error="Авто-возврат по запросу покупателя",
+                ) or r
+                for m in self.store.list_vip_rental_members(r.id):
+                    self.store.update_vip_rental_member_status(m.id, "revoked")
+                refunded_ids.append(f"#{r.order_id} («{sname}»)")
+            else:
+                failed_ids.append(f"#{r.order_id} («{sname}»)")
+
+        if refunded_ids and not failed_ids:
+            orders_txt = ", ".join(refunded_ids)
+            return {
+                "refunded": True,
+                "rental": last_rec,
+                "buyer_message": (
+                    f"✅ По вашему запросу оформили возврат по заказу {orders_txt} и убрали вас из очереди ожидания. "
+                    f"Деньги вернутся на ваш баланс FunPay!"
+                ),
+                "admin_notice": (
+                    f"💸 <b>Бот сам оформил возврат и убрал из очереди</b>\n"
+                    f"Заказ(ы): <b>{orders_txt}</b> · Покупатель: {last_rec.buyer_name}"
+                ),
+            }
+
+        if refunded_ids and failed_ids:
+            return {
+                "refunded": True,
+                "rental": last_rec,
+                "buyer_message": (
+                    f"✅ Вернули оплату и сняли с очереди по {', '.join(refunded_ids)}. "
+                    f"По {', '.join(failed_ids)} не получилось автоматически — передал продавцу NFDOJFDSFI!"
+                ),
+                "admin_notice": (
+                    f"⚠️ <b>Частичный авто-возврат</b>\n"
+                    f"Успешно: {', '.join(refunded_ids)}\nОшибка (нужно вручную): {', '.join(failed_ids)}"
+                ),
+            }
+
+        return {
+            "refunded": False,
+            "rental": last_rec,
+            "buyer_message": (
+                f"Не удалось автоматически оформить возврат по {', '.join(failed_ids)} — "
+                f"уже передал запрос продавцу NFDOJFDSFI, он отменит заказ вручную."
+            ),
+            "admin_notice": (
+                f"🚨 <b>Нужен ручной возврат по {', '.join(failed_ids)}</b>\n"
+                f"Покупатель {last_rec.buyer_name} попросил возврат, но API FunPay не подтвердил отмену."
+            ),
+        }
 

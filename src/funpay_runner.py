@@ -31,7 +31,7 @@ from src.bridge import (
 )
 from src.config import Settings
 from src.image_utils import MAX_IMAGE_BYTES, bytes_to_data_url
-from src.roblox_vip import RobloxVipService, format_duration_human
+from src.roblox_vip import RobloxVipService, format_duration_human, is_refund_request_text
 from src.shop_sync import (
     LOTS_LAST_WATCH_SETTING_KEY,
     fetch_offer_details_summary,
@@ -126,6 +126,8 @@ class FunPayBotRunner:
         self.vip = bridge.vip if bridge is not None else RobloxVipService(settings, assistant.store)
         self._batches: dict[str, _PendingBatch] = {}
         self._chat_locks: dict[str, asyncio.Lock] = {}
+        self._ingress_locks: dict[str, asyncio.Lock] = {}
+        self._bg_tasks: set[asyncio.Task[object]] = set()
         self._last_sender_by_chat: dict[str, tuple[int | None, str]] = {}
         self._ignored_seller_ids: set[int] = set()
         self._ignored_seller_usernames: set[str] = set()
@@ -147,6 +149,18 @@ class FunPayBotRunner:
             lock = asyncio.Lock()
             self._chat_locks[chat_key] = lock
         return lock
+
+    def _get_ingress_lock(self, chat_key: str) -> asyncio.Lock:
+        lock = self._ingress_locks.get(chat_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._ingress_locks[chat_key] = lock
+        return lock
+
+    def _spawn_bg(self, coro: object) -> None:
+        task = asyncio.create_task(coro)  # type: ignore[arg-type]
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def _resolve_sender(self, bot: Bot, message: Message) -> tuple[int | None, str]:
         """Resolve sender even when `is_heading` is False (follow-up consecutive messages)."""
@@ -675,7 +689,7 @@ class FunPayBotRunner:
                         show_manual_confirm=bool(vip_bonus.get("regrant_needed")),
                     )
         except Exception as exc:
-            logger.debug("Could not process NewReviewEvent: %s", exc)
+            logger.exception("Could not process NewReviewEvent: %s", exc)
 
     async def _deliver_vip_chat_payload(
         self,
@@ -729,6 +743,14 @@ class FunPayBotRunner:
             return
 
         async with self._get_lock(chat_key):
+            # Coalesce any late messages that arrived in this chat right before lock acquisition
+            extra_batch = self._batches.pop(chat_key, None)
+            if extra_batch and extra_batch.messages:
+                if extra_batch.timer_task and not extra_batch.timer_task.done():
+                    extra_batch.timer_task.cancel()
+                batch.messages.extend(extra_batch.messages)
+                batch.image_urls.extend(extra_batch.image_urls)
+
             combined_text = "\n".join(text for _, text in batch.messages if text).strip()
             msg_ids = [msg_id for msg_id, _ in batch.messages]
             if not combined_text and not batch.image_urls:
@@ -752,7 +774,13 @@ class FunPayBotRunner:
                 else f"fp_chat:{chat_key}"
             )
             buyer_name = batch.sender_username or f"Покупатель {batch.sender_id or chat_key}"
-            lot_context = await self._fetch_lot_context(bot, batch.sender_id)
+            try:
+                lot_context = await asyncio.wait_for(
+                    self._fetch_lot_context(bot, batch.sender_id),
+                    timeout=2.5,
+                )
+            except Exception:
+                lot_context = None
 
             logger.info(
                 "Incoming message batch from %s (chat=%s, imgs=%d): %s",
@@ -779,6 +807,32 @@ class FunPayBotRunner:
                     reply_body=status_text,
                 )
                 return
+
+            # Automatic refund & waitlist/queue removal for unstarted VIP orders (`queued` / `waiting_nick` / `pending_manual`)
+            if combined_text and not paused and is_refund_request_text(combined_text):
+                refund_res = await self.vip.process_refund_request(
+                    chat_id=chat_key,
+                    bot=bot,
+                    dry_run=self.settings.dry_run,
+                )
+                if refund_res is not None:
+                    reply_body = sanitize_for_funpay(refund_res.get("buyer_message", ""))
+                    await self._deliver_vip_chat_payload(
+                        bot=bot,
+                        batch=batch,
+                        chat_key=chat_key,
+                        buyer_key=buyer_key,
+                        buyer_name=buyer_name,
+                        combined_text=combined_text,
+                        msg_ids=msg_ids,
+                        reply_body=reply_body,
+                    )
+                    if self.bridge and refund_res.get("admin_notice"):
+                        await self.bridge.notify_vip_event(
+                            refund_res["admin_notice"],
+                            rental=refund_res.get("rental"),
+                        )
+                    return
 
             # Paid VIP waiting_nick delivery stays active even if the owner replied manually pre-sale.
             if combined_text:
@@ -849,10 +903,19 @@ class FunPayBotRunner:
                     funpay_msg_ids=msg_ids,
                     lot_context=lot_context,
                     image_data_urls=image_data_urls or None,
+                    extract_memory=False,
                 )
             except Exception as exc:
                 logger.exception("Failed to generate AI reply for chat %s: %s", chat_key, exc)
                 return
+
+            self._spawn_bg(
+                self.assistant.extract_memories_background(
+                    buyer_key=buyer_key,
+                    latest_user_text=combined_text or "[Скриншот]",
+                    latest_assistant_text=outcome.reply_text,
+                )
+            )
 
             if outcome.memory_updates:
                 logger.info("Memory updates for %s: %s", buyer_name, "; ".join(outcome.memory_updates))
@@ -947,7 +1010,8 @@ class FunPayBotRunner:
             await self._handle_owner_manual_message(message, msg_text)
             return
 
-        await self._refresh_counterparties(bot)
+        if time.time() - self._last_counterparties_sync >= 900:
+            self._spawn_bg(self._refresh_counterparties(bot))
         if self._is_ignored_purchase_seller(sender_id, sender_username):
             logger.info(
                 "Игнорируем сообщение от продавца (из ваших покупок): %s (id=%s)",
@@ -961,27 +1025,28 @@ class FunPayBotRunner:
             return
         chat_key = str(chat_id)
 
-        batch = self._batches.get(chat_key)
-        if batch is None:
-            batch = _PendingBatch(
-                chat_id=chat_id,
-                chat_name=str(message.chat_name or ""),
-                sender_id=sender_id,
-                sender_username=sender_username,
-            )
-            self._batches[chat_key] = batch
-        else:
-            if batch.sender_id is None and sender_id is not None:
-                batch.sender_id = sender_id
-            if not batch.sender_username and sender_username:
-                batch.sender_username = sender_username
-            if batch.timer_task and not batch.timer_task.done():
-                batch.timer_task.cancel()
+        async with self._get_ingress_lock(chat_key):
+            batch = self._batches.get(chat_key)
+            if batch is None:
+                batch = _PendingBatch(
+                    chat_id=chat_id,
+                    chat_name=str(message.chat_name or ""),
+                    sender_id=sender_id,
+                    sender_username=sender_username,
+                )
+                self._batches[chat_key] = batch
+            else:
+                if batch.sender_id is None and sender_id is not None:
+                    batch.sender_id = sender_id
+                if not batch.sender_username and sender_username:
+                    batch.sender_username = sender_username
+                if batch.timer_task and not batch.timer_task.done():
+                    batch.timer_task.cancel()
 
-        batch.messages.append((message.id, msg_text))
-        if msg_image:
-            batch.image_urls.append(msg_image)
-        batch.timer_task = asyncio.create_task(self._flush_batch(bot, chat_key))
+            batch.messages.append((message.id, msg_text))
+            if msg_image:
+                batch.image_urls.append(msg_image)
+            batch.timer_task = asyncio.create_task(self._flush_batch(bot, chat_key))
 
     async def run(self) -> None:
         """Start FunPay bot polling loop."""
@@ -1004,7 +1069,15 @@ class FunPayBotRunner:
         )
 
         purged = self.assistant.store.purge_memories_by_substrings(
-            ("сервер общий", "другие арендаторы", "почти пустой", "пусто или почти", "пустой или почти")
+            (
+                "сервер общий",
+                "другие арендаторы",
+                "почти пустой",
+                "пусто или почти",
+                "пустой или почти",
+                "13:10",
+                "рабочее время",
+            )
         )
         if purged:
             logger.info("Очищено устаревших записей памяти (про общий сервер): %d", purged)

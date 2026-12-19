@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ from src.config import Settings
 from src.memory_engine import SmartMemoryEngine
 from src.memory_store import MemoryStore
 from src.prompts import SELLER_SYSTEM_PROMPT
-from src.roblox_vip import format_vip_occupancy_summary
+from src.roblox_vip import format_vip_occupancy_summary, format_duration_human, format_expiry_msk
 from src.shop_sync import LOTS_CATALOG_SETTING_KEY
 from src.text_sanitizer import sanitize_for_funpay
 
@@ -37,9 +38,12 @@ _HUMAN_ATTN_RE = (
     "торг",
     "дешев",
     "возврат",
-    "верни деньги",
+    "верни",
+    "верните",
     "манибек",
     "манибэк",
+    "отмен",
+    "не хочу ждать",
     "жалоб",
     "арбитраж",
     "поддержк",
@@ -66,6 +70,40 @@ def _detect_needs_human(user_text: str, reply_text: str) -> bool:
     return any(marker in combined for marker in _HUMAN_ATTN_RE)
 
 
+_VIP_COMPACT_RE = re.compile(
+    r"^-\s*(?:\[#\d+\]\s*)?🎮\s*VIP\s+([^|]+?)\s*\|\s*⏱\s*([^|]+?)\s*\|.*?—\s*([0-9.,]+\s*₽)",
+    re.IGNORECASE,
+)
+
+
+def _compact_lots_for_prompt(lots_text: str) -> str:
+    """Group repetitive 100-line VIP offer rows per game to slash prompt tokens and latency."""
+    lines = lots_text.splitlines()
+    vip_groups: dict[str, list[str]] = {}
+    other_lines: list[str] = []
+    for line in lines:
+        s = line.strip()
+        m = _VIP_COMPACT_RE.match(s)
+        if m:
+            game = m.group(1).strip()
+            tier = re.sub(r"\s*\([^)]*\)", "", m.group(2)).strip()
+            price = m.group(3).strip()
+            vip_groups.setdefault(game, []).append(f"{tier}: {price}")
+        else:
+            other_lines.append(line)
+
+    out_parts: list[str] = []
+    if vip_groups:
+        vip_summary = ["### VIP-серверы Roblox (АВТОВЫДАЧА 24/7 +1ч за отзыв 5★):"]
+        for game, tiers in vip_groups.items():
+            vip_summary.append(f"- VIP {game}: " + " | ".join(tiers))
+        out_parts.append("\n".join(vip_summary))
+    cleaned_other = "\n".join(other_lines).strip()
+    if cleaned_other:
+        out_parts.append(cleaned_other)
+    return "\n\n".join(out_parts)
+
+
 def _load_shop_knowledge(path: Path, store: MemoryStore | None = None) -> str:
     chunks: list[str] = []
     for candidate in (path, path.parent / "funpay_playbook.md"):
@@ -87,9 +125,9 @@ def _load_shop_knowledge(path: Path, store: MemoryStore | None = None) -> str:
     if not lots_text and store is not None:
         lots_text = store.get_setting(LOTS_CATALOG_SETTING_KEY, "").strip()
     if lots_text:
-        chunks.append(lots_text)
+        chunks.append(_compact_lots_for_prompt(lots_text))
 
-    return "\n\n".join(chunks)[:48000]
+    return "\n\n".join(chunks)[:32000]
 
 
 class FunPayAIAssistant:
@@ -107,10 +145,39 @@ class FunPayAIAssistant:
         self.ai = ai_client
         self.memory = memory_engine or SmartMemoryEngine(store, ai_client)
 
+    def _build_chat_vip_context(self, chat_id: str) -> str:
+        if not chat_id:
+            return ""
+        rentals = self.store.list_vip_rentals_by_chat(
+            chat_id,
+            statuses=("active", "queued", "waiting_nick", "pending_manual"),
+        )
+        if not rentals:
+            return ""
+        servers = {s.id: s for s in self.store.list_vip_servers()}
+        lines: list[str] = []
+        for r in rentals:
+            srv = servers.get(r.server_id)
+            sname = srv.name if srv else f"#{r.server_id}"
+            members = self.store.list_vip_rental_members(r.id)
+            nicks = [n for n in [r.roblox_username, *(m.roblox_username for m in members)] if n]
+            nick_s = ", ".join(nicks) if nicks else "пока не указан"
+            dur = format_duration_human(r.duration_hours)
+            if r.status == "active":
+                lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, АКТИВЕН до {format_expiry_msk(r.expires_at)}): VIP {sname} ({dur}), ники: {nick_s}")
+            elif r.status == "queued":
+                lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, В ОЧЕРЕДИ): VIP {sname} ({dur}), ники: {nick_s}")
+            elif r.status == "waiting_nick":
+                lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ЖДЁМ НИК): VIP {sname} ({dur})")
+            else:
+                lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, НА ПОДТВЕРЖДЕНИИ): VIP {sname} ({dur}), ники: {nick_s}")
+        return "\n".join(lines)
+
     def _build_system_prompt(
         self,
         *,
         buyer_key: str = "",
+        chat_id: str = "",
         buyer_name: str,
         memory_block: str,
         lot_context: str | None,
@@ -124,6 +191,10 @@ class FunPayAIAssistant:
         vip_occupancy = format_vip_occupancy_summary(self.store)
         if vip_occupancy:
             parts.append(f"=== Текущая занятость VIP-серверов прямо сейчас ===\n{vip_occupancy}")
+
+        chat_orders = self._build_chat_vip_context(chat_id)
+        if chat_orders:
+            parts.append(f"=== Заказы и VIP-аренды этого покупателя в текущем чате ===\n{chat_orders}")
 
         if buyer_name:
             parts.append(f"Имя/ник покупателя на FunPay: {buyer_name}")
@@ -159,6 +230,7 @@ class FunPayAIAssistant:
         persist_user_message: bool = True,
         model_override: str | None = None,
         image_data_urls: list[str] | None = None,
+        extract_memory: bool = True,
     ) -> ReplyOutcome:
         """Process incoming buyer message(s) with optional screenshots, generate reply, and update memory."""
         effective_text = (user_text or "").strip()
@@ -204,6 +276,7 @@ class FunPayAIAssistant:
 
         system_prompt = self._build_system_prompt(
             buyer_key=buyer_key,
+            chat_id=chat_id,
             buyer_name=buyer_name,
             memory_block=retrieved.format_for_prompt(),
             lot_context=lot_context,
@@ -239,12 +312,14 @@ class FunPayAIAssistant:
             sender_name="AI",
         )
 
-        updates = await self.memory.extract_and_apply(
-            buyer_key=buyer_key,
-            recent_messages=history,
-            latest_user_text=effective_text,
-            latest_assistant_text=reply_text,
-        )
+        updates: list[str] = []
+        if extract_memory:
+            updates = await self.memory.extract_and_apply(
+                buyer_key=buyer_key,
+                recent_messages=history,
+                latest_user_text=effective_text,
+                latest_assistant_text=reply_text,
+            )
 
         return ReplyOutcome(
             reply_text=reply_text,
@@ -255,3 +330,26 @@ class FunPayAIAssistant:
             reasoning=ai_reply.reasoning,
             needs_human=_detect_needs_human(effective_text, reply_text),
         )
+
+    async def extract_memories_background(
+        self,
+        *,
+        buyer_key: str,
+        latest_user_text: str,
+        latest_assistant_text: str,
+    ) -> list[str]:
+        """Run memory curation asynchronously after the buyer reply was already delivered."""
+        clean = (latest_user_text or "").strip().lower()
+        if len(clean) < 8 or clean in {"ок", "да", "нет", "спс", "спасибо", "привет", "ку", "/время", "!время"}:
+            return []
+        try:
+            history = self.store.get_recent_messages(buyer_key, limit=self.settings.short_term_history_limit)
+            return await self.memory.extract_and_apply(
+                buyer_key=buyer_key,
+                recent_messages=history[:-2] if len(history) >= 2 else history,
+                latest_user_text=latest_user_text,
+                latest_assistant_text=latest_assistant_text,
+            )
+        except Exception as exc:
+            logger.debug("Background memory extraction failed: %s", exc)
+            return []

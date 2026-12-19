@@ -41,6 +41,7 @@ class AIClient:
                 base_url=settings.ai_base_url,
                 api_key=settings.ai_api_key,
                 timeout=settings.ai_timeout_seconds,
+                max_retries=0,
             )
 
     async def complete(

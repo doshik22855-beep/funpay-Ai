@@ -1194,3 +1194,166 @@ def test_vip_time_command_upsell_extend_loyalty_and_friend_vacuum(tmp_path: Path
     asyncio.run(_run())
     store.close()
 
+
+def test_auto_refund_queue_removal_burst_coalescing_and_compact_prompt(tmp_path: Path) -> None:
+    """Verify safe auto-refund on queued/waiting_nick, protection of active orders, single reply per burst, and compact catalog."""
+    from types import SimpleNamespace
+    from src.ai_client import AIResponse
+    from src.assistant import FunPayAIAssistant, _compact_lots_for_prompt
+    from src.bridge import FunPayTelegramBridge
+    from src.funpay_runner import FunPayBotRunner
+
+    # 1. Compact catalog groups 100 repetitive VIP lines cleanly
+    sample_cat = "\n".join([
+        "- [#1] 🎮 VIP Fisch | ⏱ 1 ЧАС | ⚡ АВТО +1Ч ЗА ОТЗЫВ, Услуги — 2.50 ₽",
+        "- [#2] 🎮 VIP Fisch | ⏱ 3 ЧАСА | ⚡ АВТО +1Ч ЗА ОТЗЫВ, Услуги — 5.50 ₽",
+        "- [#3] 🎮 VIP Blox Fruits | ⏱ 1 ЧАС | ⚡ АВТО +1Ч ЗА ОТЗЫВ, VIP-сервер — 1.00 ₽",
+        "- [#4] 🐍 Гайд: Бот на Python — 1.21 ₽ [АВТОВЫДАЧА]",
+    ])
+    compact = _compact_lots_for_prompt(sample_cat)
+    assert "VIP Fisch: 1 ЧАС: 2.50 ₽ | 3 ЧАСА: 5.50 ₽" in compact
+    assert "Гайд: Бот на Python" in compact
+
+    base = _make_settings(tmp_path)
+    settings = Settings(**{**base.__dict__, "dry_run": False, "debounce_seconds": 0.08})
+    store = MemoryStore(settings.memory_db_path)
+
+    ai_calls: list[list[dict[str, object]]] = []
+
+    class _CountingAI:
+        async def complete(self, messages, **kwargs):
+            sys_txt = str(messages[0].get("content", "")) if messages else ""
+            if "Верни СТРОГО валидный JSON" in sys_txt:
+                return AIResponse(text='{"operations": []}', model="fake")
+            ai_calls.append(messages)
+            return AIResponse(text="Да, можно позвать до 3 друзей!", model="fake")
+
+    sent_fp_messages: list[tuple[object, str]] = []
+    refunded_orders: list[str] = []
+
+    class _RefundRoblox(RobloxClient):
+        async def resolve_usernames(self, usernames: list[str]) -> dict[str, RobloxUser]:
+            users = {
+                "robbikin0": RobloxUser(user_id=9101, username="Robbikin0", display_name="Robbikin0"),
+                "dack6754": RobloxUser(user_id=9102, username="dack6754", display_name="dack6754"),
+            }
+            return {u.lower(): users[u.lower()] for u in usernames if u.lower() in users}
+
+        async def get_authenticated_user(self, cookie: str) -> RobloxUser | None:
+            return RobloxUser(user_id=555, username="TwinVipHost", display_name="TwinVipHost")
+
+        async def grant_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
+            return RobloxActionResult(ok=True, action="friend_accepted", detail="ok")
+
+    class _FakeStorage:
+        async def is_message_sent_by_bot(self, msg_id: int) -> bool:
+            return False
+
+    class _FakeFpBot:
+        initialized = True
+        userid = 999
+        username = "NFDOJFDSFI"
+
+        def __init__(self) -> None:
+            self.storage = _FakeStorage()
+
+        async def get_order_page(self, order_id: str):
+            return SimpleNamespace(order_id=order_id, order_status="PAID")
+
+        async def refund(self, order_id: str) -> bool:
+            refunded_orders.append(order_id)
+            return True
+
+        async def send_message(self, chat_id, text: str):
+            sent_fp_messages.append((chat_id, text))
+            return SimpleNamespace(id=800 + len(sent_fp_messages))
+
+        async def get_offers(self, *args, **kwargs):
+            return []
+
+    assistant = FunPayAIAssistant(settings, store, _CountingAI())  # type: ignore[arg-type]
+    bridge = FunPayTelegramBridge(settings, store)
+    bridge.vip = RobloxVipService(settings, store, client=_RefundRoblox())
+    bridge.vip.set_cookie("good_cookie")
+
+    srv = store.create_or_update_vip_server(name="Blox Fruits", access_mode="friend")
+    store.set_vip_offer_rule(101, server_id=srv.id, duration_hours=2.0, offer_title="VIP Blox Fruits 2ч", access_mode="friend")
+
+    fp_bot = _FakeFpBot()
+    bridge.attach_funpay_bot(fp_bot)  # type: ignore[arg-type]
+    runner = FunPayBotRunner(settings, assistant, bridge=bridge)
+    runner._last_counterparties_sync = time.time() + 9999
+
+    async def _run() -> None:
+        # Active rental on chat 1001
+        s_act = await bridge.vip.handle_new_sale(
+            order_id="ORD_ACT1",
+            offer_id=101,
+            buyer_name="ActiveGuy",
+            buyer_chat_id="1001",
+            initial_nick="Robbikin0",
+        )
+        assert s_act is not None and s_act["rental"].status == "active"
+
+        # Queued rental #1 on chat 2002 + review bonus before start (no "до после выдачи"!)
+        s_q1 = await bridge.vip.handle_new_sale(
+            order_id="ORD_Q1",
+            offer_id=101,
+            buyer_name="b1xx21",
+            buyer_chat_id="2002",
+        )
+        assert s_q1 is not None and s_q1["rental"].status == "queued"
+        bon = await bridge.vip.process_review_bonus(order_id="ORD_Q1", rating=5)
+        assert bon is not None and "после выдачи" not in bon["chat_message"].replace("после выдачи доступа", "")
+
+        # Queued rental #2 on chat 3003 (Wek4ik)
+        s_q2 = await bridge.vip.handle_new_sale(
+            order_id="ORD_Q2",
+            offer_id=101,
+            buyer_name="Wek4ik",
+            buyer_chat_id="3003",
+        )
+        assert s_q2 is not None and s_q2["rental"].status == "queued"
+
+        # Queued #2 sends nick then `@ dack6754` (with space after @) -> both saved on queued rental!
+        r_nick1 = await bridge.vip.process_buyer_nick_message(chat_id="3003", text="Robbikin0")
+        assert r_nick1 is not None and "№2" in r_nick1["buyer_message"]
+        r_nick2 = await bridge.vip.process_buyer_nick_message(chat_id="3003", text="@ dack6754")
+        assert r_nick2 is not None and "2/4" in r_nick2["buyer_message"]
+        assert len(store.list_vip_rental_members(s_q2["rental"].id, statuses=("queued",))) == 1
+
+        # Burst of 2 messages from b1xx21 asking for refund -> ONE single reply, auto-refunds #ORD_Q1 & removes from queue!
+        m1 = SimpleNamespace(message=SimpleNamespace(id=501, chat_id=2002, chat_identifier=2002, chat_name="users-999-2002", sender_id=2002, sender_username="b1xx21", text="возврат", image_url=None))
+        m2 = SimpleNamespace(message=SimpleNamespace(id=502, chat_id=2002, chat_identifier=2002, chat_name="users-999-2002", sender_id=2002, sender_username="b1xx21", text="«возврат»", image_url=None))
+        await asyncio.gather(
+            runner.on_new_message(m1, fp_bot),  # type: ignore[arg-type]
+            runner.on_new_message(m2, fp_bot),  # type: ignore[arg-type]
+        )
+        await asyncio.sleep(0.2)
+        assert refunded_orders == ["ORD_Q1"]
+        assert store.get_vip_rental_by_order("ORD_Q1").status == "refunded"  # type: ignore[union-attr]
+        assert len(store.list_queued_rentals_for_server(srv.id)) == 1  # only Wek4ik remains in queue!
+        assert sum(1 for cid, _ in sent_fp_messages if cid == 2002) == 1
+
+        # Active renter asking for refund MUST NOT be auto-refunded!
+        m_act = SimpleNamespace(message=SimpleNamespace(id=503, chat_id=1001, chat_identifier=1001, chat_name="users-999-1001", sender_id=1001, sender_username="ActiveGuy", text="верни деньги", image_url=None))
+        await runner.on_new_message(m_act, fp_bot)  # type: ignore[arg-type]
+        await asyncio.sleep(0.18)
+        assert "ORD_ACT1" not in refunded_orders
+        assert any(cid == 1001 and "уже был выдан" in txt for cid, txt in sent_fp_messages)
+
+        # Simultaneous 2-message AI burst merges into ONE single AI call + reply, and sees Wek4ik's paid order!
+        g1 = SimpleNamespace(message=SimpleNamespace(id=601, chat_id=3003, chat_identifier=3003, chat_name="users-999-3003", sender_id=3003, sender_username="Wek4ik", text="Привет", image_url=None))
+        g2 = SimpleNamespace(message=SimpleNamespace(id=602, chat_id=3003, chat_identifier=3003, chat_name="users-999-3003", sender_id=3003, sender_username="Wek4ik", text="А с друзьями можно?", image_url=None))
+        await asyncio.gather(
+            runner.on_new_message(g1, fp_bot),  # type: ignore[arg-type]
+            runner.on_new_message(g2, fp_bot),  # type: ignore[arg-type]
+        )
+        await asyncio.sleep(0.2)
+        assert len(ai_calls) == 1
+        assert "ORD_Q2" in str(ai_calls[0][0]["content"])
+        assert sum(1 for cid, _ in sent_fp_messages if cid == 3003) == 1
+
+    asyncio.run(_run())
+    store.close()
+

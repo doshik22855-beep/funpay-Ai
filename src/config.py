@@ -126,7 +126,7 @@ class Settings:
             ),
             ai_max_tokens=max_tokens,
             ai_temperature=float(os.getenv("AI_TEMPERATURE", "0.45")),
-            ai_timeout_seconds=float(os.getenv("AI_TIMEOUT_SECONDS", "45")),
+            ai_timeout_seconds=float(os.getenv("AI_TIMEOUT_SECONDS", "20")),
             debounce_seconds=max(0.5, float(os.getenv("DEBOUNCE_SECONDS", "3.5"))),
             short_term_history_limit=max(2, int(os.getenv("SHORT_TERM_HISTORY_LIMIT", "12"))),
             max_buyer_memories_in_context=max(1, int(os.getenv("MAX_BUYER_MEMORIES_IN_CONTEXT", "8"))),

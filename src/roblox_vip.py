@@ -11,9 +11,11 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
+from src.memory_store import VipOfferRule
+
 if TYPE_CHECKING:
     from src.config import Settings
-    from src.memory_store import MemoryStore, VipOfferRule, VipRentalRecord, VipServerRecord
+    from src.memory_store import MemoryStore, VipRentalRecord, VipServerRecord
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,11 @@ KNOWN_VIP_PLACE_IDS: dict[str, int] = {
 
 _FRIEND_ADD_RE = re.compile(
     r"(?:@|\b(?:друг\w*|кент\w*|брат\w*|добав\w*|закин\w*|ник\w*|пригл\w*|тимейт\w*|сквад\w*|username|nick)\b)",
+    re.IGNORECASE,
+)
+
+_LINK_FRIEND_FALLBACK_RE = re.compile(
+    r"(?:добав\w*\s*(?:в\s+)?др\w*|в\s+друз\w*|прим\w*\s*заяв\w*|<13|возраст|не\s+пуска\w*|не\s+открыва\w*|ссылка\s+не\s+работа\w*)",
     re.IGNORECASE,
 )
 
@@ -889,30 +896,65 @@ class RobloxClient:
             captcha_required=pcap or pcap2,
         )
 
+    async def fetch_vip_server_info(self, cookie: str, vip_server_id: int) -> RobloxServerInfo | None:
+        """Fetch current VIP server metadata (including live `invite_link`) by ID."""
+        if not (cookie or "").strip() or not vip_server_id:
+            return None
+        for ep in (
+            f"https://games.roblox.com/v1/vip-servers/{int(vip_server_id)}",
+            f"https://games.roblox.com/v1/private-servers/{int(vip_server_id)}",
+        ):
+            st, data, _, _ = await self._authed_request("GET", ep, cookie)
+            if st == 200 and isinstance(data, dict):
+                game = data.get("game") or {}
+                uid = game.get("universeId") if isinstance(game, dict) else data.get("universeId")
+                return RobloxServerInfo(
+                    vip_server_id=int(vip_server_id),
+                    name=str(data.get("name") or (game.get("name") if isinstance(game, dict) else "") or f"VIP #{vip_server_id}"),
+                    game_name=str((game.get("name") if isinstance(game, dict) else "") or ""),
+                    universe_id=int(uid) if isinstance(uid, int) else None,
+                    invite_link=str(data.get("link") or ""),
+                )
+        return None
+
     async def regenerate_vip_link(self, cookie: str, vip_server_id: int) -> RobloxActionResult:
-        """Ask Roblox to rotate the private server join code."""
+        """Ask Roblox to rotate the private server join code so old links immediately stop working."""
         if not (cookie or "").strip():
             return RobloxActionResult(ok=False, action="regen_link", detail="Нет cookie", needs_manual=True)
-        st, data, txt, cap = await self._authed_request(
-            "PATCH",
+        last_status = 500
+        last_txt = ""
+        last_cap = False
+        for ep in (
             f"https://games.roblox.com/v1/vip-servers/{int(vip_server_id)}",
-            cookie,
-            json_body={"newJoinCode": True},
-        )
-        if st == 200 and isinstance(data, dict):
-            new_link = str(data.get("link") or "")
-            return RobloxActionResult(
-                ok=True,
-                action="regen_link",
-                detail="Ссылка VIP-сервера обновлена",
-                new_invite_link=new_link,
+            f"https://games.roblox.com/v1/private-servers/{int(vip_server_id)}",
+        ):
+            st, data, txt, cap = await self._authed_request(
+                "PATCH",
+                ep,
+                cookie,
+                json_body={"newJoinCode": True},
             )
+            last_status, last_txt, last_cap = st, txt, cap
+            if st in {200, 204}:
+                new_link = str(data.get("link") or "") if isinstance(data, dict) else ""
+                if not new_link:
+                    info = await self.fetch_vip_server_info(cookie, vip_server_id)
+                    if info is not None and info.invite_link:
+                        new_link = info.invite_link
+                return RobloxActionResult(
+                    ok=True,
+                    action="regen_link",
+                    detail="Ссылка VIP-сервера перегенерирована (старая отключена)",
+                    new_invite_link=new_link,
+                )
+            if st not in {404, 405}:
+                break
         return RobloxActionResult(
             ok=False,
             action="regen_link",
-            detail=f"PATCH vip-server {st}: {txt[:160]}",
+            detail="Roblox запросил капчу при обновлении ссылки" if last_cap else f"PATCH vip-server {last_status}: {last_txt[:160]}",
             needs_manual=True,
-            captcha_required=cap,
+            captcha_required=last_cap,
         )
 
 
@@ -947,10 +989,42 @@ class RobloxVipService:
         self.store.set_setting("vip_review_bonus_hours", str(max(0.0, float(hours))))
 
     def get_auto_rotate_hourly_links(self) -> bool:
-        return self.store.get_setting("vip_auto_rotate_hourly", "0") == "1"
+        return self.store.get_setting("vip_auto_rotate_hourly", "1") == "1"
 
     def set_auto_rotate_hourly_links(self, enabled: bool) -> None:
         self.store.set_setting("vip_auto_rotate_hourly", "1" if enabled else "0")
+
+    def migrate_all_to_link_mode(self, *, force: bool = False) -> tuple[int, int]:
+        """Switch existing VIP servers and offer rules to link+regenerate mode."""
+        if not force and self.store.get_setting("vip_migrated_to_link_v1", "") == "1":
+            return 0, 0
+        srv_changed = 0
+        for srv in self.store.list_vip_servers():
+            if srv.access_mode != "link":
+                self.store.create_or_update_vip_server(
+                    server_id=srv.id,
+                    name=srv.name,
+                    invite_link=srv.invite_link,
+                    vip_server_id=srv.vip_server_id,
+                    universe_id=srv.universe_id,
+                    access_mode="link",
+                    max_slots=srv.max_slots,
+                    notes=srv.notes,
+                )
+                srv_changed += 1
+        rule_changed = 0
+        for rule in self.store.list_vip_offer_rules():
+            if rule.access_mode != "link":
+                self.store.set_vip_offer_rule(
+                    rule.offer_id,
+                    server_id=rule.server_id,
+                    duration_hours=rule.duration_hours,
+                    offer_title=rule.offer_title,
+                    access_mode="link",
+                )
+                rule_changed += 1
+        self.store.set_setting("vip_migrated_to_link_v1", "1")
+        return srv_changed, rule_changed
 
     def resolve_mode(self, server: VipServerRecord, rule: VipOfferRule) -> str:
         if rule.access_mode in {"link", "friend", "whitelist"}:
@@ -958,6 +1032,111 @@ class RobloxVipService:
         if server.access_mode in {"link", "friend", "whitelist"}:
             return server.access_mode
         return "link"
+
+    async def _discover_server_meta(self, server: VipServerRecord, cookie: str) -> VipServerRecord:
+        """Try to discover `vip_server_id` and `invite_link` from Roblox API for an unbound server."""
+        if not cookie:
+            return server
+        if server.vip_server_id:
+            if not server.invite_link:
+                info = await self.client.fetch_vip_server_info(cookie, server.vip_server_id)
+                if info is not None and info.invite_link:
+                    updated = self.store.create_or_update_vip_server(
+                        server_id=server.id,
+                        name=server.name,
+                        invite_link=info.invite_link,
+                        vip_server_id=server.vip_server_id,
+                        universe_id=info.universe_id or server.universe_id,
+                        access_mode=server.access_mode,
+                        max_slots=server.max_slots,
+                        notes=server.notes,
+                    )
+                    if updated is not None:
+                        return updated
+            return server
+
+        try:
+            found, _ = await self.client.list_my_private_servers(cookie)
+        except Exception as exc:
+            logger.debug("Roblox server auto-discover failed for %s: %s", server.name, exc)
+            return server
+        if not found:
+            return server
+
+        aliases = {
+            "yba": "your bizarre adventure",
+            "mm2": "murder mystery 2",
+            "tds": "tower defense simulator",
+            "dti": "dress to impress",
+            "bss": "bee swarm simulator",
+            "ps99": "pet simulator 99",
+            "sab": "steal a brainrot",
+            "bf": "blox fruits",
+        }
+        target_hay = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", server.name.lower()).strip()
+        for k, v in aliases.items():
+            if k in target_hay and v not in target_hay:
+                target_hay += f" {v}"
+            elif v in target_hay and k not in target_hay:
+                target_hay += f" {k}"
+        tokens = [t for t in re.findall(r"[a-zа-я0-9]+", target_hay) if len(t) >= 2 and t not in {"vip", "server", "the", "for", "of"}]
+
+        matched_info: RobloxServerInfo | None = None
+        best_score = 0
+        for item in found:
+            cand = f"{item.name} {item.game_name}".lower()
+            if cand.strip() == server.name.strip().lower():
+                matched_info = item
+                break
+            if tokens:
+                hits = sum(1 for tok in tokens if re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", cand))
+                needed = len(tokens) if len(tokens) <= 2 else len(tokens) - 1
+                if hits >= needed and hits > best_score:
+                    best_score = hits
+                    matched_info = item
+
+        if matched_info is None:
+            return server
+
+        updated = self.store.create_or_update_vip_server(
+            server_id=server.id,
+            name=server.name,
+            invite_link=matched_info.invite_link or server.invite_link,
+            vip_server_id=matched_info.vip_server_id,
+            universe_id=matched_info.universe_id or server.universe_id,
+            access_mode=server.access_mode,
+            max_slots=server.max_slots,
+            notes=server.notes,
+        )
+        return updated or server
+
+    async def ensure_server_link(
+        self,
+        server: VipServerRecord,
+        *,
+        force_regen: bool = False,
+    ) -> tuple[VipServerRecord, str]:
+        """Return `(fresh_server, invite_link)`, fetching or regenerating from Roblox if needed."""
+        fresh = self.store.get_vip_server(server.id) or server
+        cookie = self.get_cookie()
+        if cookie and (not fresh.vip_server_id or not fresh.invite_link):
+            fresh = await self._discover_server_meta(fresh, cookie)
+        if cookie and fresh.vip_server_id and (force_regen or not fresh.invite_link):
+            res = await self.client.regenerate_vip_link(cookie, fresh.vip_server_id)
+            if res.ok and res.new_invite_link:
+                updated = self.store.create_or_update_vip_server(
+                    server_id=fresh.id,
+                    name=fresh.name,
+                    invite_link=res.new_invite_link,
+                    vip_server_id=fresh.vip_server_id,
+                    universe_id=fresh.universe_id,
+                    access_mode=fresh.access_mode,
+                    max_slots=fresh.max_slots,
+                    notes=fresh.notes,
+                )
+                if updated is not None:
+                    fresh = updated
+        return fresh, fresh.invite_link
 
     async def _grant_access_for_user_id(
         self,
@@ -1017,27 +1196,40 @@ class RobloxVipService:
         rental: VipRentalRecord,
         server: VipServerRecord,
     ) -> RobloxActionResult:
-        """Revoke main buyer AND all invited friends when timer expires."""
+        """Revoke access when timer expires: regenerate link (in link mode) AND evict/unfriend users."""
         mode = rental.access_mode
         cookie = self.get_cookie()
+        fresh_srv = self.store.get_vip_server(server.id) or server
         if mode == "link":
-            if (
-                self.get_auto_rotate_hourly_links()
-                and rental.duration_hours < 48
-                and server.vip_server_id
-                and cookie
-            ):
-                res = await self.client.regenerate_vip_link(cookie, server.vip_server_id)
+            if cookie and not fresh_srv.vip_server_id:
+                fresh_srv = await self._discover_server_meta(fresh_srv, cookie)
+
+            # Evict any known buyer/friend accounts so AFK players are kicked immediately too
+            if cookie:
+                members_l = self.store.list_vip_rental_members(
+                    rental.id,
+                    statuses=("active", "pending_manual", "revoke_failed"),
+                )
+                for uid in [u for u in (rental.roblox_user_id, *(m.roblox_user_id for m in members_l)) if u]:
+                    try:
+                        await self.client.revoke_friend(cookie, uid)
+                    except Exception:
+                        pass
+                for m in members_l:
+                    self.store.update_vip_rental_member_status(m.id, "expired")
+
+            if self.get_auto_rotate_hourly_links() and fresh_srv.vip_server_id and cookie:
+                res = await self.client.regenerate_vip_link(cookie, fresh_srv.vip_server_id)
                 if res.ok and res.new_invite_link:
                     self.store.create_or_update_vip_server(
-                        server_id=server.id,
-                        name=server.name,
+                        server_id=fresh_srv.id,
+                        name=fresh_srv.name,
                         invite_link=res.new_invite_link,
-                        vip_server_id=server.vip_server_id,
-                        universe_id=server.universe_id,
-                        access_mode=server.access_mode,
-                        max_slots=server.max_slots,
-                        notes=server.notes,
+                        vip_server_id=fresh_srv.vip_server_id,
+                        universe_id=fresh_srv.universe_id,
+                        access_mode=fresh_srv.access_mode,
+                        max_slots=fresh_srv.max_slots,
+                        notes=fresh_srv.notes,
                     )
                 return res
             return RobloxActionResult(ok=True, action="link_expired", detail="Срок аренды по ссылке истёк")
@@ -1258,6 +1450,45 @@ class RobloxVipService:
                     rule = candidate
                     offer_id = candidate.offer_id
                     break
+        if rule is None and offer_title:
+            low_t = offer_title.lower()
+            if "vip" in low_t or "вип" in low_t or "приват" in low_t:
+                syn_oid = int(offer_id) if offer_id else 0
+                if syn_oid:
+                    self.sync_servers_from_lots_index([{"offer_id": syn_oid, "title": offer_title}], only_missing=True)
+                    rule = self.store.get_vip_offer_rule(syn_oid)
+                if rule is None:
+                    # Fallback on-the-fly match even when FunPay offer_id wasn't resolved (e.g. 429 on order page)
+                    tmp_srv_idx = [{"offer_id": 999999999, "title": offer_title}]
+                    m_game = re.search(
+                        r"(?:vip|вип)\s+(?:сервер\s+)?([A-Za-z0-9][A-Za-z0-9 :\-']{1,45}?)(?:\s*\||\s*$)",
+                        offer_title,
+                        re.IGNORECASE,
+                    )
+                    matched_srv = None
+                    if m_game:
+                        g_low = m_game.group(1).strip().lower()
+                        for cand_srv in self.store.list_vip_servers():
+                            if cand_srv.name.strip().lower() == g_low or g_low in cand_srv.name.strip().lower():
+                                matched_srv = cand_srv
+                                break
+                        if matched_srv is None and g_low not in {"сервер", "server"}:
+                            matched_srv = self.store.create_or_update_vip_server(
+                                name=m_game.group(1).strip(),
+                                access_mode="link",
+                                notes="Автосоздано при покупке",
+                            )
+                    if matched_srv is not None:
+                        rule = VipOfferRule(
+                            offer_id=offer_id or 0,
+                            server_id=matched_srv.id,
+                            offer_title=offer_title,
+                            duration_hours=self._parse_hours_from_title(offer_title) or 1.0,
+                            access_mode=matched_srv.access_mode or "link",
+                            updated_at=dt.datetime.now(dt.timezone.utc).timestamp(),
+                        )
+                    else:
+                        _ = tmp_srv_idx
         if rule is None:
             return None
         server = self.store.get_vip_server(rule.server_id)
@@ -1280,6 +1511,13 @@ class RobloxVipService:
             if extended is None:
                 return None
             self.store.set_setting(f"vip_merged_order_{order_id}", str(same_active.id))
+            link_reminder = ""
+            if extended.access_mode == "link":
+                server, cur_link = await self.ensure_server_link(server)
+                if extended.roblox_user_id and self.get_cookie():
+                    await self.client.unblock_user(self.get_cookie(), extended.roblox_user_id)
+                if cur_link:
+                    link_reminder = f"\n🔗 Актуальная ссылка: {cur_link}"
             exp_str = format_expiry_msk(extended.expires_at)
             rem_str = format_remaining_human(extended.expires_at, now=now)
             return {
@@ -1288,7 +1526,7 @@ class RobloxVipService:
                 "buyer_message": (
                     f"🔥 Продление VIP «{server.name}» по заказу #{order_id} засчитано!\n"
                     f"⏱ Добавили ещё +{dur_str} прямо к вашей текущей аренде (итого осталось {rem_str}, до {exp_str}) — "
-                    f"играть можно дальше без кика!{self._bonus_promo_line()}"
+                    f"играть можно дальше без кика!{link_reminder}{self._bonus_promo_line()}"
                 ),
                 "admin_notice": (
                     f"⏱ <b>Авто-продление VIP «{server.name}» (+{dur_str})</b>\n"
@@ -1305,7 +1543,7 @@ class RobloxVipService:
             clean_initial = (initial_nick or "").strip()
             resolved_initial = (
                 await self.client.resolve_from_message(clean_initial)
-                if clean_initial and mode in {"friend", "whitelist"}
+                if clean_initial
                 else None
             )
             rental = self.store.create_vip_rental(
@@ -1331,23 +1569,23 @@ class RobloxVipService:
                 now=now,
             )
             pos_num = ahead + 1
-            if resolved_initial is not None:
+            if mode == "link":
+                nick_line = "\n🔗 Как только дойдёт ваша очередь, бот сразу пришлёт свежую VIP-ссылку и запустит таймер!"
+            elif resolved_initial is not None:
                 nick_line = (
                     f"\n✅ Ваш ник {resolved_initial.username} уже сохранён — как только дойдёт ваша очередь, "
                     "бот сам добавит вас и запустит таймер!"
                 )
-            elif mode in {"friend", "whitelist"}:
+            else:
                 nick_line = (
                     "\n✏️ Чтобы бот выдал доступ сразу после освобождения — напишите сюда ваш точный @username в Roblox!"
                 )
-            else:
-                nick_line = "\n🔗 Как только дойдёт ваша очередь, бот сразу пришлёт свежую VIP-ссылку и запустит таймер!"
 
             buyer_msg = (
                 f"⏳ Сервер «{server.name}» сейчас занят {busy_phrase}.\n"
                 f"Таймер по вашему заказу ({dur_str}) НЕ тикает и начнётся только после реальной выдачи доступа — "
                 f"вы №{pos_num} в очереди!{nick_line}\n"
-                f"Если ждать неудобно — напишите сюда «возврат», продавец без проблем вернёт оплату."
+                f"Если ждать неудобно — напишите сюда «возврат», бот сам вернёт оплату."
             )
             admin_msg = (
                 f"⏳ <b>VIP-сервер «{server.name}» занят — заказ #{pos_num} в очереди</b>\n"
@@ -1364,14 +1602,21 @@ class RobloxVipService:
             }
 
         if mode == "link":
+            server, invite_link = await self.ensure_server_link(server)
+            clean_initial = (initial_nick or "").strip()
+            resolved_initial = await self.client.resolve_from_message(clean_initial) if clean_initial else None
+            if resolved_initial is not None and self.get_cookie():
+                await self.client.unblock_user(self.get_cookie(), resolved_initial.user_id)
             expires = now + (total_hours * 3600.0)
-            status = "active" if server.invite_link else "pending_manual"
+            status = "active" if invite_link else "pending_manual"
             rental = self.store.create_vip_rental(
                 order_id=order_id,
                 server_id=server.id,
                 offer_id=offer_id,
                 buyer_name=buyer_name,
                 buyer_chat_id=buyer_chat_id,
+                roblox_username=resolved_initial.username if resolved_initial else "",
+                roblox_user_id=resolved_initial.user_id if resolved_initial else None,
                 access_mode="link",
                 duration_hours=total_hours,
                 status=status,
@@ -1382,18 +1627,21 @@ class RobloxVipService:
                 return None
 
             dur_str = format_duration_human(total_hours)
-            if server.invite_link:
+            if invite_link:
                 buyer_msg = (
                     f"🎮 VIP-сервер «{server.name}» готов!\n"
-                    f"🔗 Ваша ссылка для входа: {server.invite_link}\n"
+                    f"🔗 Ваша ссылка для входа: {invite_link}\n"
                     f"⏱ Доступ на: {dur_str} (до {format_expiry_msk(expires)}).\n"
-                    f"⚠️ Для входа по ссылке на аккаунте Roblox должен быть возраст 13+ (если не пускает — напишите сюда ваш @username)."
+                    f"📱 Если с телефона ссылка не пускает сразу — вставьте её в Safari/Chrome или Заметки и откройте (для <13 напишите «добавь в др @ваш_ник»).\n"
+                    f"⏱ Проверить остаток: /время"
                     f"{self._bonus_promo_line()}"
                 )
                 admin_msg = (
                     f"🎮 <b>VIP-ссылка выдана автоматически</b>\n"
                     f"Сервер: <b>{server.name}</b> · Срок: <b>{dur_str}</b>\n"
-                    f"Покупатель: {buyer_name} · Заказ <code>#{order_id}</code>"
+                    f"Покупатель: {buyer_name}"
+                    + (f" (<code>{resolved_initial.username}</code>)" if resolved_initial else "")
+                    + f" · Заказ <code>#{order_id}</code>"
                 )
                 return {
                     "rental": rental,
@@ -1475,8 +1723,9 @@ class RobloxVipService:
         server: VipServerRecord,
         text: str,
     ) -> dict[str, Any] | None:
-        if rental.access_mode not in {"friend", "whitelist"}:
+        if rental.access_mode == "link" and not _LINK_FRIEND_FALLBACK_RE.search(text):
             return None
+        grant_mode = "friend" if rental.access_mode == "link" else rental.access_mode
         existing = self.store.list_vip_rental_members(rental.id)
         used_ids = {m.roblox_user_id for m in existing}
         if rental.roblox_user_id is not None:
@@ -1505,7 +1754,7 @@ class RobloxVipService:
                     "server": server,
                     "buyer_message": (
                         "Не нашёл такой аккаунт в Roblox 🤔\n"
-                        "Пришлите точный @username друга (логин из профиля, не Display Name), и я сразу его добавлю!"
+                        "Пришлите точный @username (логин из профиля, не Display Name), и я сразу добавлю в друзья!"
                     ),
                     "admin_notice": "",
                     "needs_manual": False,
@@ -1522,13 +1771,20 @@ class RobloxVipService:
         added_ok: list[str] = []
         manual_needed: list[str] = []
         for u in new_users:
-            res = await self._grant_access_for_user_id(rental.access_mode, server, u.user_id)
-            self.store.add_vip_rental_member(
-                rental.id,
-                u.username,
-                u.user_id,
-                status="active" if res.ok else "pending_manual",
-            )
+            res = await self._grant_access_for_user_id(grant_mode, server, u.user_id)
+            if rental.roblox_user_id is None and rental.access_mode == "link":
+                rental = self.store.update_vip_rental(
+                    rental.id,
+                    roblox_username=u.username,
+                    roblox_user_id=u.user_id,
+                ) or rental
+            else:
+                self.store.add_vip_rental_member(
+                    rental.id,
+                    u.username,
+                    u.user_id,
+                    status="active" if res.ok else "pending_manual",
+                )
             if res.ok:
                 added_ok.append(u.username)
             else:
@@ -1665,7 +1921,10 @@ class RobloxVipService:
                         }
 
             active = self.store.get_active_rental_by_chat(chat_id)
-            if active is not None and _looks_like_friend_add_message(text):
+            if active is not None and (
+                (active.access_mode in {"friend", "whitelist"} and _looks_like_friend_add_message(text))
+                or (active.access_mode == "link" and _LINK_FRIEND_FALLBACK_RE.search(text) and extract_roblox_username_candidates(text))
+            ):
                 a_server = self.store.get_vip_server(active.server_id)
                 if a_server is not None:
                     return await self._add_friends_to_active_rental(active, a_server, text)
@@ -1701,6 +1960,7 @@ class RobloxVipService:
 
     async def activate_next_queued_rental(self, server: VipServerRecord) -> dict[str, Any] | None:
         """Promote the earliest `queued` rental on `server.id` once the server becomes free."""
+        server = self.store.get_vip_server(server.id) or server
         if self.store.get_server_busy_rental(server.id) is not None:
             return None
         queued = self.store.get_next_queued_rental(server.id)
@@ -1711,26 +1971,30 @@ class RobloxVipService:
         now = dt.datetime.now(dt.timezone.utc).timestamp()
 
         if queued.access_mode == "link":
+            server, invite_link = await self.ensure_server_link(server)
+            if queued.roblox_user_id and self.get_cookie():
+                await self.client.unblock_user(self.get_cookie(), queued.roblox_user_id)
             expires = now + (queued.duration_hours * 3600.0)
-            status = "active" if server.invite_link else "pending_manual"
+            status = "active" if invite_link else "pending_manual"
             updated = self.store.update_vip_rental(
                 queued.id,
                 status=status,
                 started_at=now if status == "active" else None,
                 expires_at=expires if status == "active" else None,
             )
-            if server.invite_link:
+            if invite_link:
                 return {
                     "rental": updated,
                     "server": server,
                     "buyer_message": (
                         f"🎉 Сервер «{server.name}» освободился — ваша очередь подошла!\n"
-                        f"🔗 Ваша ссылка: {server.invite_link}\n"
-                        f"⏱ Доступ запущен на {dur_str} (до {format_expiry_msk(expires)})."
+                        f"🔗 Ваша ссылка: {invite_link}\n"
+                        f"⏱ Доступ запущен на {dur_str} (до {format_expiry_msk(expires)}).\n"
+                        f"📱 С телефона: вставьте ссылку в Safari/Chrome или Заметки и откройте (для <13 напишите «добавь в др @ваш_ник»)."
                         f"{self._bonus_promo_line()}"
                     ),
                     "admin_notice": (
-                        f"🚀 <b>Выдана VIP-ссылка из очереди</b>\n"
+                        f"🚀 <b>Выдана свежая VIP-ссылка из очереди</b>\n"
                         f"Сервер: <b>{server.name}</b> · Покупатель: {queued.buyer_name} ({dur_str})"
                     ),
                     "needs_manual": False,
@@ -1858,7 +2122,14 @@ class RobloxVipService:
         server = self.store.get_vip_server(updated.server_id)
         regrant_ok = True
         regrant_detail = ""
-        if was_revoked and server is not None and updated.access_mode in {"friend", "whitelist"}:
+        regrant_link = ""
+        if was_revoked and server is not None and updated.access_mode == "link":
+            if updated.roblox_user_id is not None and self.get_cookie():
+                await self.client.unblock_user(self.get_cookie(), updated.roblox_user_id)
+            server, regrant_link = await self.ensure_server_link(server)
+            if not regrant_link:
+                regrant_ok = False
+        elif was_revoked and server is not None and updated.access_mode in {"friend", "whitelist"}:
             if updated.roblox_user_id is not None:
                 await self.client.unblock_user(self.get_cookie(), updated.roblox_user_id)
             res = await self.grant_rental_access(updated, server)
@@ -1869,12 +2140,23 @@ class RobloxVipService:
                 m_res = await self._grant_access_for_user_id(updated.access_mode, server, member.roblox_user_id)
                 self.store.update_vip_rental_member_status(member.id, "active" if m_res.ok else "pending_manual")
 
+        if was_revoked and not regrant_ok:
+            updated = self.store.update_vip_rental(
+                updated.id,
+                status="pending_manual",
+                started_at=None,
+                expires_at=None,
+                last_error=regrant_detail or "Не удалось автоматически вернуть доступ за отзыв",
+            ) or updated
+
         dur_b = format_duration_human(bonus_hours)
         exp_str = format_expiry_msk(updated.expires_at)
         chat_msg = (
             f"🎁 Спасибо за отзыв! Продлили вашу VIP-аренду ещё на +{dur_b} (новый срок: до {exp_str})."
         )
-        if was_revoked and regrant_ok and updated.access_mode == "friend":
+        if was_revoked and regrant_ok and updated.access_mode == "link" and regrant_link:
+            chat_msg += f"\n🔗 Новая ссылка для входа: {regrant_link}"
+        elif was_revoked and regrant_ok and updated.access_mode == "friend":
             chat_msg += f" {regrant_detail or 'Заявка в друзья снова отправлена'} — заходите в игру → Servers → Private Servers → Join!"
         elif was_revoked and not regrant_ok:
             chat_msg += " Продавец сейчас вернёт доступ на сервер!"
@@ -1991,12 +2273,15 @@ class RobloxVipService:
             hours = self._parse_hours_from_title(title) or 1.0
             if "ссылк" in hay:
                 mode = "link"
-            elif best_srv.access_mode == "whitelist" and best_srv.vip_server_id and has_cookie:
-                mode = "whitelist"
-            elif has_cookie or hours < 48.0:
+            elif "друз" in hay or "friend" in hay:
                 mode = "friend"
+            elif best_srv.access_mode in {"link", "friend", "whitelist"}:
+                if best_srv.access_mode == "whitelist" and not (best_srv.vip_server_id and has_cookie):
+                    mode = "link"
+                else:
+                    mode = best_srv.access_mode
             else:
-                mode = best_srv.access_mode or "friend"
+                mode = "link"
 
             self.store.set_vip_offer_rule(
                 oid,
@@ -2031,8 +2316,8 @@ class RobloxVipService:
             if key not in existing:
                 srv = self.store.create_or_update_vip_server(
                     name=game_name,
-                    access_mode="friend",
-                    notes="Создано из каталога FunPay (режим Друзья)",
+                    access_mode="link",
+                    notes="Создано из каталога FunPay (режим Ссылка)",
                 )
                 existing[key] = srv
                 created += 1
@@ -2073,7 +2358,7 @@ class RobloxVipService:
                     invite_link=item.invite_link,
                     vip_server_id=item.vip_server_id,
                     universe_id=item.universe_id,
-                    access_mode="friend",
+                    access_mode="link",
                     notes=item.game_name,
                 )
                 existing_by_name[created_srv.name.strip().lower()] = created_srv

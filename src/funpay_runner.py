@@ -21,7 +21,7 @@ from funpaybotengine.dispatching.events.builtin_events import (
 from funpaybotengine.dispatching.filters.message_filters import MessageTypeFilter
 from funpaybotengine.runner.config import RunnerConfig
 from funpaybotengine.types import CurrentlyViewingOfferInfo, Message
-from funpaybotengine.types.enums import MessageType
+from funpaybotengine.types.enums import MessageType, OrderStatus
 
 from src.assistant import FunPayAIAssistant
 from src.bridge import (
@@ -103,6 +103,37 @@ def _is_system_funpay_notification(
     return False
 
 
+def _parse_title_amount_and_nick(title: str) -> tuple[int, str]:
+    """Extract quantity and trailing character nick from FunPay order preview title when order page fails."""
+    qty = 1
+    nick = ""
+    raw = (title or "").strip()
+    if not raw:
+        return qty, nick
+    m_qty = re.search(r",\s*(\d+)\s*шт\.?(?:,\s*(.+))?$", raw, re.IGNORECASE)
+    if m_qty:
+        try:
+            qty = max(1, int(m_qty.group(1)))
+        except ValueError:
+            qty = 1
+        tail = (m_qty.group(2) or "").strip()
+        if tail and tail not in {"-", "—", ".", "none"} and not re.search(r"[₽$€]", tail):
+            nick = tail
+    return qty, nick
+
+
+def _is_fresh_order_date_text(date_text: str) -> bool:
+    low = (date_text or "").strip().lower()
+    if not low:
+        return False
+    if "только что" in low or "секунд" in low:
+        return True
+    m_min = re.search(r"(\d+)\s*минут", low)
+    if m_min and int(m_min.group(1)) <= 5:
+        return True
+    return False
+
+
 def _is_private_chat(message: Message) -> bool:
     """Ensure we only respond in private buyer-seller chats, never public/flood chats."""
     if isinstance(message.chat_id, int):
@@ -135,6 +166,8 @@ class FunPayBotRunner:
         self._sales_buyer_usernames: set[str] = set()
         self._last_counterparties_sync: float = 0.0
         self._offer_details_cache: dict[int, tuple[float, list[str]]] = {}
+        self._last_reconcile_ts: float = 0.0
+        self._reconcile_backoff_until: float = 0.0
         if bridge is not None:
             bridge.register_batch_canceller(self.cancel_chat_batch)
 
@@ -413,147 +446,236 @@ class FunPayBotRunner:
         """Record new sale, notify Telegram, and optionally greet buyer in order chat."""
         try:
             preview = await event.get_order_preview()
-            order_id = str(getattr(preview, "id", ""))
-            cp = getattr(preview, "counterparty", None)
-            buyer_name = str(getattr(cp, "username", "") or "Покупатель")
-            buyer_id = getattr(cp, "id", None)
-            title = str(getattr(preview, "title", "") or "")
-            total = getattr(preview, "total", None)
-            total_val = getattr(total, "value", None)
-            total_char = str(getattr(total, "character", "₽") or "₽")
-            total_float = float(total_val) if isinstance(total_val, (int, float)) else None
-            total_text = f"{total_val} {total_char}" if total_val is not None else "—"
-
-            order_chat_id: int | str | None = (
+            event_chat_id = (
                 getattr(getattr(event, "message", None), "chat_identifier", None)
                 or getattr(getattr(event, "message", None), "chat_id", None)
             )
-            auto_delivered = False
-            order_sub_id: int | None = None
-            order_amount: int = 1
-            order_short_title: str = title
-            initial_nick: str = ""
-            order_page = await self._fetch_order_page_safe(event, bot, order_id)
-            if order_page is not None:
-                page_chat_id = getattr(getattr(order_page, "chat", None), "id", None)
-                if page_chat_id is not None:
-                    order_chat_id = page_chat_id
-                auto_delivered = bool(getattr(order_page, "delivered_goods", None))
-                order_sub_id = getattr(order_page, "order_subcategory_id", None)
-                raw_amt = getattr(order_page, "amount", None)
-                if isinstance(raw_amt, int) and raw_amt > 0:
-                    order_amount = raw_amt
-                short_d = getattr(order_page, "short_description", None)
-                if short_d:
-                    order_short_title = str(short_d)
-                order_data = getattr(order_page, "data", None)
-                if isinstance(order_data, dict):
-                    for key_name in ("имя персонажа", "ник", "никнейм", "username", "nickname", "character name"):
-                        val = str(order_data.get(key_name) or "").strip()
-                        if val and val not in {"-", "—", "none"}:
-                            initial_nick = val
-                            break
-
-            if order_id:
-                self.assistant.store.record_sale(
-                    order_id=order_id,
-                    buyer_name=buyer_name,
-                    title=title,
-                    total_value=total_float,
-                    currency=total_char,
-                )
-                if buyer_id is not None:
-                    bkey = f"fp_user:{int(buyer_id)}"
-                    self.assistant.store.upsert_buyer(
-                        bkey,
-                        username=buyer_name,
-                        user_id=int(buyer_id),
-                        chat_id=str(order_chat_id) if order_chat_id is not None else "",
-                    )
-                    self.assistant.store.add_memory(
-                        scope="buyer",
-                        buyer_key=bkey,
-                        fact_key=f"order_{order_id}",
-                        content=f"Купил «{title}» (заказ #{order_id}, сумма {total_text})",
-                        tags=["заказ", "покупка"],
-                        importance=5,
-                    )
-
-            if self.bridge:
-                await self.bridge.notify_new_sale(
-                    order_id=order_id,
-                    buyer_name=buyer_name,
-                    title=title,
-                    total_text=total_text,
-                    chat_id=str(order_chat_id) if order_chat_id is not None else None,
-                )
-
-            custom_post_msg = ""
-            matched_offer_id: int | None = None
-            lookup_title = order_short_title or title
-            if self.bridge and lookup_title:
-                matched = self.bridge.find_offer_by_title(lookup_title, sub_id=order_sub_id) or self.bridge.find_offer_by_title(title, sub_id=order_sub_id)
-                if matched:
-                    oid = int(matched["offer_id"])
-                    matched_offer_id = oid
-                    sid = int(matched["sub_id"])
-                    custom_post_msg = self.bridge.get_lot_post_message(oid)
-                    if matched.get("auto_delivery"):
-                        try:
-                            refilled = await self.bridge.auto_refill_offer_if_needed(sid, oid, target_count=500)
-                            stock_info = refilled or await get_offer_stock_info(bot, sid, oid)
-                            if stock_info.auto_delivery and len(stock_info.secret_lines) <= 2:
-                                await self.bridge.notify_low_stock([stock_info])
-                        except Exception:
-                            pass
-
-            vip_sale_res = None
-            if order_id and order_chat_id is not None:
-                vip_sale_res = await self.vip.handle_new_sale(
-                    order_id=order_id,
-                    offer_id=matched_offer_id,
-                    buyer_name=buyer_name,
-                    buyer_chat_id=str(order_chat_id),
-                    offer_title=lookup_title,
-                    quantity=order_amount,
-                    initial_nick=initial_nick,
-                )
-            if vip_sale_res is not None:
-                self.assistant.store.set_setting(f"greeted_order_{order_id}", "1")
-                bmsg = sanitize_for_funpay(vip_sale_res["buyer_message"])
-                if bmsg:
-                    if self.settings.dry_run:
-                        logger.info("[DRY_RUN] VIP sale msg to %s:\n%s", order_chat_id, bmsg)
-                    else:
-                        try:
-                            await bot.send_message(chat_id=order_chat_id, text=bmsg)
-                        except Exception as exc:
-                            logger.warning("Failed to send VIP sale message to %s: %s", order_chat_id, exc)
-                if self.bridge and vip_sale_res.get("admin_notice"):
-                    await self.bridge.notify_vip_event(
-                        vip_sale_res["admin_notice"],
-                        rental=vip_sale_res.get("rental"),
-                        show_manual_confirm=bool(vip_sale_res.get("needs_manual")),
-                    )
-                return
-
-            if (
-                order_id
-                and order_chat_id is not None
-                and (custom_post_msg or not self.bridge or self.bridge.auto_greet_enabled)
-                and self.assistant.store.get_setting(f"greeted_order_{order_id}", "") != "1"
-            ):
-                asyncio.create_task(
-                    self._send_delayed_order_greeting(
-                        bot,
-                        order_chat_id,
-                        order_id,
-                        auto_delivered,
-                        custom_body=custom_post_msg,
-                    )
-                )
+            await self._process_sale_preview(preview, bot, event=event, event_chat_id=event_chat_id)
         except Exception as exc:
             logger.exception("Could not process NewSaleEvent: %s", exc)
+
+    async def _process_sale_preview(
+        self,
+        preview: object,
+        bot: Bot,
+        *,
+        event: object | None = None,
+        event_chat_id: int | str | None = None,
+    ) -> bool:
+        """Process a paid sale from either real-time `NewSaleEvent` or background catch-up reconciliation."""
+        order_id = str(getattr(preview, "id", "") or "").strip()
+        if not order_id:
+            return False
+        cp = getattr(preview, "counterparty", None)
+        buyer_name = str(getattr(cp, "username", "") or "Покупатель")
+        buyer_id = getattr(cp, "id", None)
+        title = str(getattr(preview, "title", "") or "")
+        total = getattr(preview, "total", None)
+        total_val = getattr(total, "value", None)
+        total_char = str(getattr(total, "character", "₽") or "₽")
+        total_float = float(total_val) if isinstance(total_val, (int, float)) else None
+        total_text = f"{total_val} {total_char}" if total_val is not None else "—"
+
+        order_chat_id: int | str | None = event_chat_id
+        auto_delivered = False
+        order_sub_id: int | None = None
+        fallback_amt, fallback_nick = _parse_title_amount_and_nick(title)
+        order_amount: int = fallback_amt
+        order_short_title: str = title
+        initial_nick: str = fallback_nick
+
+        order_page = await self._fetch_order_page_safe(event, bot, order_id)
+        if order_page is not None:
+            page_chat_id = getattr(getattr(order_page, "chat", None), "id", None)
+            if page_chat_id is not None:
+                order_chat_id = page_chat_id
+            auto_delivered = bool(getattr(order_page, "delivered_goods", None))
+            order_sub_id = getattr(order_page, "order_subcategory_id", None)
+            raw_amt = getattr(order_page, "amount", None)
+            if isinstance(raw_amt, int) and raw_amt > 0:
+                order_amount = raw_amt
+            short_d = getattr(order_page, "short_description", None)
+            if short_d:
+                order_short_title = str(short_d)
+            order_data = getattr(order_page, "data", None)
+            if isinstance(order_data, dict):
+                for key_name in ("имя персонажа", "ник", "никнейм", "username", "nickname", "character name"):
+                    val = str(order_data.get(key_name) or "").strip()
+                    if val and val not in {"-", "—", "none"}:
+                        initial_nick = val
+                        break
+
+        if order_chat_id is None and buyer_name and callable(getattr(bot, "get_chat_by_name", None)):
+            try:
+                found_chat = await bot.get_chat_by_name(buyer_name)
+                if found_chat is not None:
+                    order_chat_id = getattr(found_chat, "id", None)
+            except Exception as exc:
+                logger.debug("Fallback get_chat_by_name(%s) failed: %s", buyer_name, exc)
+
+        self.assistant.store.record_sale(
+            order_id=order_id,
+            buyer_name=buyer_name,
+            title=title,
+            total_value=total_float,
+            currency=total_char,
+        )
+        if buyer_id is not None:
+            bkey = f"fp_user:{int(buyer_id)}"
+            self.assistant.store.upsert_buyer(
+                bkey,
+                username=buyer_name,
+                user_id=int(buyer_id),
+                chat_id=str(order_chat_id) if order_chat_id is not None else "",
+            )
+            self.assistant.store.add_memory(
+                scope="buyer",
+                buyer_key=bkey,
+                fact_key=f"order_{order_id}",
+                content=f"Купил «{title}» (заказ #{order_id}, сумма {total_text})",
+                tags=["заказ", "покупка"],
+                importance=5,
+            )
+
+        if self.bridge:
+            await self.bridge.notify_new_sale(
+                order_id=order_id,
+                buyer_name=buyer_name,
+                title=title,
+                total_text=total_text,
+                chat_id=str(order_chat_id) if order_chat_id is not None else None,
+            )
+
+        custom_post_msg = ""
+        matched_offer_id: int | None = None
+        lookup_title = order_short_title or title
+        if self.bridge and lookup_title:
+            matched = self.bridge.find_offer_by_title(lookup_title, sub_id=order_sub_id) or self.bridge.find_offer_by_title(title, sub_id=order_sub_id)
+            if matched:
+                oid = int(matched["offer_id"])
+                matched_offer_id = oid
+                sid = int(matched["sub_id"])
+                custom_post_msg = self.bridge.get_lot_post_message(oid)
+                if matched.get("auto_delivery"):
+                    try:
+                        refilled = await self.bridge.auto_refill_offer_if_needed(sid, oid, target_count=500)
+                        stock_info = refilled or await get_offer_stock_info(bot, sid, oid)
+                        if stock_info.auto_delivery and len(stock_info.secret_lines) <= 2:
+                            await self.bridge.notify_low_stock([stock_info])
+                    except Exception:
+                        pass
+
+        vip_sale_res = None
+        if order_chat_id is not None:
+            vip_sale_res = await self.vip.handle_new_sale(
+                order_id=order_id,
+                offer_id=matched_offer_id,
+                buyer_name=buyer_name,
+                buyer_chat_id=str(order_chat_id),
+                offer_title=lookup_title,
+                quantity=order_amount,
+                initial_nick=initial_nick,
+            )
+        if vip_sale_res is not None:
+            self.assistant.store.set_setting(f"greeted_order_{order_id}", "1")
+            bmsg = sanitize_for_funpay(vip_sale_res["buyer_message"])
+            if bmsg:
+                if self.settings.dry_run:
+                    logger.info("[DRY_RUN] VIP sale msg to %s:\n%s", order_chat_id, bmsg)
+                else:
+                    try:
+                        await bot.send_message(chat_id=order_chat_id, text=bmsg)
+                    except Exception as exc:
+                        logger.warning("Failed to send VIP sale message to %s: %s", order_chat_id, exc)
+            if self.bridge and vip_sale_res.get("admin_notice"):
+                await self.bridge.notify_vip_event(
+                    vip_sale_res["admin_notice"],
+                    rental=vip_sale_res.get("rental"),
+                    show_manual_confirm=bool(vip_sale_res.get("needs_manual")),
+                )
+            return True
+
+        if (
+            order_chat_id is not None
+            and (custom_post_msg or not self.bridge or self.bridge.auto_greet_enabled)
+            and self.assistant.store.get_setting(f"greeted_order_{order_id}", "") != "1"
+        ):
+            asyncio.create_task(
+                self._send_delayed_order_greeting(
+                    bot,
+                    order_chat_id,
+                    order_id,
+                    auto_delivered,
+                    custom_body=custom_post_msg,
+                )
+            )
+        return False
+
+    async def _seed_preboot_orders(self, bot: Bot) -> None:
+        """Mark old pre-boot PAID orders as skipped for catch-up so restart doesn't re-trigger old sales."""
+        getter = getattr(bot, "get_sales", None)
+        if not callable(getter):
+            return
+        try:
+            sales = await getter()
+        except Exception as exc:
+            logger.debug("Pre-boot get_sales seed skipped: %s", exc)
+            return
+        for o in (getattr(sales, "orders", None) or [])[:40]:
+            oid = str(getattr(o, "id", "") or "").strip()
+            if not oid or getattr(o, "status", None) != OrderStatus.PAID:
+                continue
+            if self.vip.store.get_vip_rental_by_order(oid) is not None:
+                continue
+            if self.assistant.store.get_setting(f"vip_merged_order_{oid}"):
+                continue
+            if self.assistant.store.get_setting(f"greeted_order_{oid}") == "1":
+                continue
+            if not _is_fresh_order_date_text(str(getattr(o, "date_text", "") or "")):
+                self.assistant.store.set_setting(f"vip_preboot_order_{oid}", "1")
+
+    async def _reconcile_recent_paid_sales(self, bot: Bot) -> int:
+        """Catch any recent PAID VIP orders missed by FunPay events (e.g. 429 or brief restart)."""
+        if time.time() < self._reconcile_backoff_until:
+            return 0
+        getter = getattr(bot, "get_sales", None)
+        if not callable(getter):
+            return 0
+        try:
+            sales = await getter()
+        except Exception as exc:
+            if "429" in str(exc):
+                self._reconcile_backoff_until = time.time() + 180.0
+            logger.debug("Order catch-up get_sales failed: %s", exc)
+            return 0
+
+        recovered = 0
+        for o in (getattr(sales, "orders", None) or [])[:15]:
+            if getattr(o, "status", None) != OrderStatus.PAID:
+                continue
+            oid = str(getattr(o, "id", "") or "").strip()
+            if not oid:
+                continue
+            if self.vip.store.get_vip_rental_by_order(oid) is not None:
+                continue
+            if self.assistant.store.get_setting(f"vip_merged_order_{oid}"):
+                continue
+            if self.assistant.store.get_setting(f"greeted_order_{oid}") == "1":
+                continue
+            if self.assistant.store.get_setting(f"vip_preboot_order_{oid}") == "1":
+                continue
+            title_low = str(getattr(o, "title", "") or "").lower()
+            if "vip" not in title_low and "вип" not in title_low and "приват" not in title_low:
+                continue
+            try:
+                ok = await self._process_sale_preview(o, bot)
+                if ok:
+                    recovered += 1
+                    logger.info("♻️ Подхвачен пропущенный VIP-заказ #%s", oid)
+            except Exception as exc:
+                logger.debug("Failed to catch up order %s: %s", oid, exc)
+            await asyncio.sleep(0.6)
+        return recovered
 
     async def _fetch_order_page_safe(self, event: object, bot: Bot, order_id: str) -> object | None:
         """Fetch OrderPage via event method if present (NewReviewEvent) or `bot.get_order_page(order_id)`."""
@@ -1104,6 +1226,10 @@ class FunPayBotRunner:
                     vip_bound,
                 )
 
+        mig_s, mig_r = self.vip.migrate_all_to_link_mode()
+        if mig_s or mig_r:
+            logger.info("Переключено на режим VIP-ссылки с регенерацией: серверов=%d, лотов=%d", mig_s, mig_r)
+
         async def _startup_background_sync() -> None:
             """Sync full offer catalog and counterparty list in background without blocking listen_events."""
             try:
@@ -1117,6 +1243,7 @@ class FunPayBotRunner:
                     logger.info("Допривязка VIP после фоновой синхронизации: серверов=%d, лотов=%d", vip_c, vip_b)
             except Exception as exc:
                 logger.warning("Не удалось автоматически загрузить лоты профиля: %s", exc)
+            await self._seed_preboot_orders(bot)
             await self._refresh_counterparties(bot, force=True)
 
         startup_sync_task = asyncio.create_task(_startup_background_sync())
@@ -1224,6 +1351,10 @@ class FunPayBotRunner:
                                 )
                 except Exception as exc:
                     logger.debug("VIP rental monitor tick failed: %s", exc)
+
+                if time.time() - self._last_reconcile_ts >= 120:
+                    self._last_reconcile_ts = time.time()
+                    await self._reconcile_recent_paid_sales(bot)
 
                 # Quietly check Roblox cookie health every 30 min (alert max once per 2h)
                 cookie = self.vip.get_cookie()

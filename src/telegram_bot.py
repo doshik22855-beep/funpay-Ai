@@ -577,16 +577,16 @@ class TelegramAssistantBot:
         cookie_txt = twin_line or ("🟢 Cookie подключён" if cookie_set else "⚪ Cookie не задан (работают ссылки / ручной режим)")
         bonus_h = vip.get_review_bonus_hours()
         bonus_txt = f"🎁 +{format_duration_human(bonus_h)} за отзыв" if bonus_h > 0 else "⏹ Бонус за отзыв ВЫКЛ"
-        rot_txt = "🔄 Сброс часовых ссылок: ВКЛ" if vip.get_auto_rotate_hourly_links() else "🔄 Сброс часовых ссылок: ВЫКЛ"
+        rot_txt = "🔄 Сброс ссылок: ВКЛ" if vip.get_auto_rotate_hourly_links() else "🔄 Сброс ссылок: ВЫКЛ"
 
         text = (
             "🎮 <b>VIP-серверы Roblox</b>\n\n"
             "<blockquote>"
             f"🍪 <b>Аккаунт:</b> {cookie_txt}\n"
             f"🖥 <b>Серверы:</b> {len(servers)} · 🔗 <b>Лоты:</b> {len(rules)} · 👥 <b>Аренды:</b> {len(active_rentals)}\n"
-            f"🎁 <b>Бонус за отзыв:</b> {bonus_txt}"
+            f"🎁 <b>Бонус за отзыв:</b> {bonus_txt} · {rot_txt}"
             "</blockquote>\n\n"
-            "<i>Почасовая аренда: бот добавляет в друзья, следит за таймером, кикает с сервера по истечении и продлевает на +1ч за отзыв.</i>"
+            "<i>По умолчанию бот сразу отправляет VIP-ссылку, по истечении времени перегенерирует её (старая ссылка умирает) и продлевает +1ч за отзыв.</i>"
         )
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -597,6 +597,10 @@ class TelegramAssistantBot:
                 [
                     InlineKeyboardButton(text=f"👥 Арендаторы ({len(active_rentals)})", callback_data="vip:rentals:active"),
                     InlineKeyboardButton(text=bonus_txt, callback_data="vip:toggle_bonus"),
+                ],
+                [
+                    InlineKeyboardButton(text=rot_txt, callback_data="vip:toggle_rotate"),
+                    InlineKeyboardButton(text="🔗 Всё в режим Ссылок", callback_data="vip:all_link"),
                 ],
                 [
                     InlineKeyboardButton(text="🍪 Cookie Roblox", callback_data="vip:cookie_prompt"),
@@ -1834,6 +1838,29 @@ class TelegramAssistantBot:
                 )
                 await callback.answer()
                 return
+            if data == "vip:toggle_rotate":
+                new_state = not vip.get_auto_rotate_hourly_links()
+                vip.set_auto_rotate_hourly_links(new_state)
+                text, kb = self._render_vip_home()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer(
+                    "🔄 Авто-регенерация ссылок после истечения: ВКЛ"
+                    if new_state
+                    else "⏹ Авто-регенерация ссылок: ВЫКЛ",
+                    show_alert=True,
+                )
+                return
+            if data == "vip:all_link":
+                s_cnt, r_cnt = vip.migrate_all_to_link_mode(force=True)
+                text, kb = self._render_vip_home()
+                await self._safe_edit(callback, text, kb)
+                await callback.answer(
+                    f"🔗 Переведено на Ссылки: серверов={s_cnt}, лотов={r_cnt}!"
+                    if (s_cnt or r_cnt)
+                    else "✅ Все серверы и лоты уже работают по ссылкам!",
+                    show_alert=True,
+                )
+                return
             if data == "vip:enable_friends_all":
                 if not vip.get_cookie():
                     await callback.answer("Сначала подключите .ROBLOSECURITY cookie!", show_alert=True)
@@ -1896,7 +1923,7 @@ class TelegramAssistantBot:
                             invite_link=item.invite_link,
                             vip_server_id=item.vip_server_id,
                             universe_id=item.universe_id,
-                            access_mode="friend",
+                            access_mode="link",
                             notes=item.game_name,
                         )
                         imported += 1
@@ -1908,7 +1935,7 @@ class TelegramAssistantBot:
                             invite_link=item.invite_link or existing.invite_link,
                             vip_server_id=item.vip_server_id,
                             universe_id=item.universe_id or existing.universe_id,
-                            access_mode="friend" if existing.access_mode == "whitelist" else existing.access_mode,
+                            access_mode=existing.access_mode or "link",
                             notes=item.game_name or existing.notes,
                         )
                 text, kb = self._render_vip_servers()

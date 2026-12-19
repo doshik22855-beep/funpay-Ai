@@ -321,13 +321,13 @@ def test_auto_bind_offers_from_index(tmp_path: Path) -> None:
     assert count == 4
 
     r1 = store.get_vip_offer_rule(101)
-    assert r1 is not None and r1.server_id == srv_bf.id and r1.duration_hours == 1.0 and r1.access_mode == "friend"
+    assert r1 is not None and r1.server_id == srv_bf.id and r1.duration_hours == 1.0 and r1.access_mode == "link"
     r2 = store.get_vip_offer_rule(102)
-    assert r2 is not None and r2.server_id == srv_bf.id and r2.duration_hours == 3.0 and r2.access_mode == "friend"
+    assert r2 is not None and r2.server_id == srv_bf.id and r2.duration_hours == 3.0 and r2.access_mode == "link"
     r3 = store.get_vip_offer_rule(103)
-    assert r3 is not None and r3.server_id == srv_fisch.id and r3.duration_hours == 24.0 and r3.access_mode == "friend"
+    assert r3 is not None and r3.server_id == srv_fisch.id and r3.duration_hours == 24.0 and r3.access_mode == "link"
     r5 = store.get_vip_offer_rule(105)
-    assert r5 is not None and r5.server_id == srv_yba.id and r5.duration_hours == 1.0 and r5.access_mode == "friend"
+    assert r5 is not None and r5.server_id == srv_yba.id and r5.duration_hours == 1.0 and r5.access_mode == "link"
     assert store.get_vip_offer_rule(104) is None
     store.close()
 
@@ -347,7 +347,7 @@ def test_sync_servers_from_lots_index(tmp_path: Path) -> None:
     assert created == 2
     assert bound == 3
     r3 = store.get_vip_offer_rule(203)
-    assert r3 is not None and r3.duration_hours == 24.0 and r3.access_mode == "friend"
+    assert r3 is not None and r3.duration_hours == 24.0 and r3.access_mode == "link"
     store.close()
 
 
@@ -1353,6 +1353,187 @@ def test_auto_refund_queue_removal_burst_coalescing_and_compact_prompt(tmp_path:
         assert len(ai_calls) == 1
         assert "ORD_Q2" in str(ai_calls[0][0]["content"])
         assert sum(1 for cid, _ in sent_fp_messages if cid == 3003) == 1
+
+    asyncio.run(_run())
+    store.close()
+
+
+def test_link_first_auto_regen_eviction_catchup_and_no_ghost_bonus(tmp_path: Path) -> None:
+    """Verify link-first auto-discovery, link rotation + eviction on expiry, no ghost active bonus, and missed-sale catch-up."""
+    from types import SimpleNamespace
+    from funpaybotengine.types.enums import OrderStatus
+    from src.ai_client import AIResponse
+    from src.assistant import FunPayAIAssistant
+    from src.bridge import FunPayTelegramBridge
+    from src.funpay_runner import FunPayBotRunner
+    from src.roblox_vip import RobloxServerInfo
+
+    store = MemoryStore(tmp_path / "vip_link_regen.db")
+    # Legacy friend server/rule should migrate cleanly to link mode
+    srv_bf = store.create_or_update_vip_server(name="Blox Fruits", access_mode="friend")
+    store.set_vip_offer_rule(701, server_id=srv_bf.id, duration_hours=24.0, offer_title="VIP Blox Fruits 24ч", access_mode="friend")
+
+    regen_counter = 0
+    evicted_uids: list[int] = []
+    unblocked_uids: list[int] = []
+
+    class _LinkRobloxClient(RobloxClient):
+        async def list_my_private_servers(self, cookie: str):
+            return [
+                RobloxServerInfo(
+                    vip_server_id=88801,
+                    name="Blox Fruits",
+                    game_name="Blox Fruits [UPD]",
+                    universe_id=994732206,
+                    invite_link="https://www.roblox.com/share?code=INITIAL_CODE&type=Server",
+                )
+            ], "HTTP 200"
+
+        async def resolve_usernames(self, usernames: list[str]) -> dict[str, RobloxUser]:
+            known = {
+                "doshik_228": RobloxUser(user_id=9001, username="Doshik_228", display_name="Doshik"),
+                "pro_gamer77": RobloxUser(user_id=9002, username="Pro_Gamer77", display_name="ProGamer"),
+            }
+            return {u.lower(): known[u.lower()] for u in usernames if u.lower() in known}
+
+        async def regenerate_vip_link(self, cookie: str, vip_server_id: int) -> RobloxActionResult:
+            nonlocal regen_counter
+            regen_counter += 1
+            new_url = f"https://www.roblox.com/share?code=ROTATED_{regen_counter}&type=Server"
+            return RobloxActionResult(ok=True, action="regen_link", detail="Rotated", new_invite_link=new_url)
+
+        async def revoke_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
+            evicted_uids.append(target_user_id)
+            return RobloxActionResult(ok=True, action="evicted_and_unfriended", detail="Evicted")
+
+        async def unblock_user(self, cookie: str, target_user_id: int) -> bool:
+            unblocked_uids.append(target_user_id)
+            return True
+
+    svc = RobloxVipService(_make_settings(tmp_path), store, client=_LinkRobloxClient())
+    svc.set_cookie("good_cookie")
+
+    mig_s, mig_r = svc.migrate_all_to_link_mode()
+    assert (mig_s, mig_r) == (1, 1)
+    assert store.get_vip_server(srv_bf.id).access_mode == "link"  # type: ignore[union-attr]
+
+    async def _run() -> None:
+        # 1. Sale arrives BEFORE invite_link or vip_server_id were saved manually -> auto-discovers & sends link!
+        s1 = await svc.handle_new_sale(
+            order_id="ORD_L1",
+            offer_id=701,
+            buyer_name="LinkBuyer1",
+            buyer_chat_id="5001",
+            initial_nick="Doshik_228",
+        )
+        assert s1 is not None
+        assert s1["rental"].status == "active"
+        assert s1["rental"].roblox_user_id == 9001
+        assert "INITIAL_CODE" in s1["buyer_message"]
+
+        # 2. Second buyer queues behind Buyer 1
+        s2 = await svc.handle_new_sale(
+            order_id="ORD_L2",
+            offer_id=701,
+            buyer_name="LinkBuyer2",
+            buyer_chat_id="5002",
+        )
+        assert s2 is not None and s2.get("queued") is True
+
+        # 3. Buyer 1 (24h!) expires -> link MUST regenerate to ROTATED_1 AND evict user 9001
+        exp_res = await svc.revoke_rental_access(s1["rental"], s1["server"])
+        assert exp_res.ok is True
+        assert regen_counter == 1
+        assert 9001 in evicted_uids
+        store.update_vip_rental(s1["rental"].id, status="expired")
+
+        # 4. Queued Buyer 2 gets promoted with the NEW rotated link (NOT INITIAL_CODE!)
+        promoted = await svc.activate_next_queued_rental(s1["server"])
+        assert promoted is not None
+        assert "ROTATED_1" in promoted["buyer_message"]
+        assert "INITIAL_CODE" not in promoted["buyer_message"]
+
+        # 5. Buyer 1 leaves 5-star review after expiry -> gets fresh link ROTATED_1 + unblock!
+        store.update_vip_rental(promoted["rental"].id, status="expired")
+        bonus = await svc.process_review_bonus(order_id="ORD_L1", rating=5)
+        assert bonus is not None
+        assert "ROTATED_1" in bonus["chat_message"]
+        assert 9001 in unblocked_uids
+        store.update_vip_rental(bonus["rental"].id, status="expired")
+
+        # 6. Ghost active fix: friend-mode regrant failure MUST NOT leave status='active'
+        srv_f = store.create_or_update_vip_server(name="YBA", access_mode="friend")
+        r_f = store.create_vip_rental(
+            order_id="ORD_GHOST",
+            server_id=srv_f.id,
+            offer_id=702,
+            buyer_name="GhostBuyer",
+            buyer_chat_id="5003",
+            roblox_username="Pro_Gamer77",
+            roblox_user_id=9002,
+            access_mode="friend",
+            duration_hours=1.0,
+            status="expired",
+            started_at=time.time() - 7200,
+            expires_at=time.time() - 3600,
+        )
+        assert r_f is not None
+        svc_cap = RobloxVipService(_make_settings(tmp_path), store, client=_StubRobloxClient(captcha_on_friend=True))
+        svc_cap.set_cookie("good_cookie")
+        ghost_res = await svc_cap.process_review_bonus(order_id="ORD_GHOST", rating=5)
+        assert ghost_res is not None
+        assert ghost_res["regrant_needed"] is True
+        assert ghost_res["rental"].status == "pending_manual"
+        assert ghost_res["rental"].expires_at is None
+
+        # 7. Missed PAID order catch-up reconciliation (even when offer_id wasn't pre-bound!)
+        base = _make_settings(tmp_path)
+        settings = Settings(**{**base.__dict__, "dry_run": False})
+
+        class _NoopAI:
+            async def complete(self, messages, **kwargs):
+                return AIResponse(text="ok", model="fake")
+
+        sent_catchup: list[tuple[object, str]] = []
+
+        class _CatchupBot:
+            initialized = True
+            userid = 999
+            username = "NFDOJFDSFI"
+
+            async def get_sales(self):
+                return SimpleNamespace(
+                    orders=[
+                        SimpleNamespace(
+                            id="ORD_CATCH1",
+                            status=OrderStatus.PAID,
+                            date_text="только что",
+                            title="🎮 VIP Blox Fruits | ⏱ 1 ЧАС, VIP-сервер, 2 шт., Pro_Gamer77",
+                            counterparty=SimpleNamespace(id=6001, username="MissedBuyer"),
+                            total=SimpleNamespace(value=2.0, character="₽"),
+                        )
+                    ]
+                )
+
+            async def get_order_page(self, order_id: str):
+                raise RuntimeError("HTTP 429 rate limited")
+
+            async def get_chat_by_name(self, name: str):
+                return SimpleNamespace(id=6001)
+
+            async def send_message(self, chat_id, text: str):
+                sent_catchup.append((chat_id, text))
+                return SimpleNamespace(id=999)
+
+        assistant = FunPayAIAssistant(settings, store, _NoopAI())  # type: ignore[arg-type]
+        bridge = FunPayTelegramBridge(settings, store)
+        bridge.vip = svc
+        runner = FunPayBotRunner(settings, assistant, bridge=bridge)
+        rec_count = await runner._reconcile_recent_paid_sales(_CatchupBot())  # type: ignore[arg-type]
+        assert rec_count == 1
+        rec_r = store.get_vip_rental_by_order("ORD_CATCH1")
+        assert rec_r is not None and rec_r.duration_hours == 2.0
+        assert any(cid == 6001 and "ROTATED_1" in txt for cid, txt in sent_catchup)
 
     asyncio.run(_run())
     store.close()

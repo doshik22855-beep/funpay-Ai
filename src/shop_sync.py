@@ -76,6 +76,8 @@ def format_offer_fields(fields: dict[str, str] | None, *, max_desc_chars: int = 
         lower_k = key.lower()
         if lower_k in _SKIP_FIELD_KEYS or "secret" in lower_k:
             continue
+        if ("вход через друзей" in val.lower() or "запросит ваш точный @username" in val.lower()) and "vip" in val.lower():
+            val = "Приватный (VIP) сервер: моментальная автовыдача персональной VIP-ссылкой 24/7 сразу после оплаты (+1ч за отзыв 5★)."
         if len(val) > max_desc_chars:
             val = val[: max_desc_chars - 1].rstrip() + "…"
         result.append(f"{key}: {val}")

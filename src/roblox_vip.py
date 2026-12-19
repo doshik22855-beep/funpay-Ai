@@ -62,15 +62,25 @@ _LINK_FRIEND_FALLBACK_RE = re.compile(
 )
 
 _REFUND_REQ_RE = re.compile(
-    r"(?:возврат\w*|маниб[еэ]к\w*|верни(?:те)?\s*(?:деньг\w*|оплат\w*|средств\w*)|"
-    r"отмен(?:и|ить|а)\s*(?:заказ\w*|аренд\w*|очеред\w*)?|не\s+хочу\s+ждать|ждать\s+не\s+буду|refund)",
+    r"(?:возврат\w*|маниб[еэ]к\w*|верни(?:те)?(?:\s+\S+){0,3}\s+(?:деньг\w*|оплат\w*|средств\w*|бабк\w*)|"
+    r"отмен(?:и|ить|ите|а)(?:\s+\S+){0,3}\s*(?:заказ\w*|аренд\w*|очеред\w*|покупк\w*)|"
+    r"не\s+хочу\s+ждать|ждать\s+не\s+буду|не\s+буду\s+(?:столько\s+)?ждать|мне\s+не\s+надо|refund)",
+    re.IGNORECASE,
+)
+
+_REFUND_NEGATED_RE = re.compile(
+    r"(?:возврат\w*\s+(?:невозмож|не\s+подлеж|нет|не\s+дела)|без\s+возврат|а\s+возврат\s+есть\?)",
     re.IGNORECASE,
 )
 
 
 def is_refund_request_text(text: str) -> bool:
     """Detect explicit buyer requests to cancel / refund an order."""
-    return bool(text and _REFUND_REQ_RE.search(text))
+    if not text or not _REFUND_REQ_RE.search(text):
+        return False
+    if _REFUND_NEGATED_RE.search(text) and "верни" not in text.lower() and "отмен" not in text.lower():
+        return False
+    return True
 
 _STOP_WORDS = {
     "roblox",
@@ -904,17 +914,22 @@ class RobloxClient:
             f"https://games.roblox.com/v1/vip-servers/{int(vip_server_id)}",
             f"https://games.roblox.com/v1/private-servers/{int(vip_server_id)}",
         ):
-            st, data, _, _ = await self._authed_request("GET", ep, cookie)
-            if st == 200 and isinstance(data, dict):
-                game = data.get("game") or {}
-                uid = game.get("universeId") if isinstance(game, dict) else data.get("universeId")
-                return RobloxServerInfo(
-                    vip_server_id=int(vip_server_id),
-                    name=str(data.get("name") or (game.get("name") if isinstance(game, dict) else "") or f"VIP #{vip_server_id}"),
-                    game_name=str((game.get("name") if isinstance(game, dict) else "") or ""),
-                    universe_id=int(uid) if isinstance(uid, int) else None,
-                    invite_link=str(data.get("link") or ""),
-                )
+            for attempt in range(2):
+                st, data, _, _ = await self._authed_request("GET", ep, cookie)
+                if st == 200 and isinstance(data, dict):
+                    game = data.get("game") or {}
+                    uid = game.get("universeId") if isinstance(game, dict) else data.get("universeId")
+                    return RobloxServerInfo(
+                        vip_server_id=int(vip_server_id),
+                        name=str(data.get("name") or (game.get("name") if isinstance(game, dict) else "") or f"VIP #{vip_server_id}"),
+                        game_name=str((game.get("name") if isinstance(game, dict) else "") or ""),
+                        universe_id=int(uid) if isinstance(uid, int) else None,
+                        invite_link=str(data.get("link") or ""),
+                    )
+                if st in {429, 500, 502, 503, 504} and attempt == 0:
+                    await asyncio.sleep(0.8)
+                    continue
+                break
         return None
 
     async def regenerate_vip_link(self, cookie: str, vip_server_id: int) -> RobloxActionResult:
@@ -2144,6 +2159,35 @@ class RobloxVipService:
                     "regrant_needed": False,
                     "chat_message": "Спасибо за 5★ отзыв! (Бонусный час доступен в течение 24ч после аренды).",
                 }
+            # Prevent stealing a server back if someone else is ALREADY renting it right now!
+            busy_now = self.store.get_server_busy_rental(rental.server_id, exclude_chat_id=rental.buyer_chat_id)
+            if busy_now is not None:
+                srv = self.store.get_vip_server(rental.server_id)
+                updated_q = self.store.update_vip_rental(
+                    rental.id,
+                    status="queued",
+                    duration_hours=bonus_hours,
+                    started_at=None,
+                    expires_at=None,
+                    reminded_at=None,
+                    review_bonus_granted=True,
+                )
+                busy_phrase, ahead = _format_busy_eta_phrase(
+                    self.store,
+                    rental.server_id,
+                    busy_now,
+                    before_rental_id=rental.id,
+                )
+                return {
+                    "rental": updated_q,
+                    "server": srv,
+                    "bonus_hours": bonus_hours,
+                    "regrant_needed": False,
+                    "chat_message": (
+                        f"🎁 Спасибо за отзыв! Начислили бонусный +{format_duration_human(bonus_hours)} к аренде «{srv.name if srv else 'VIP'}».\n"
+                        f"⏳ Сейчас сервер занят {busy_phrase} — вы №{ahead + 1} в очереди, как только освободится, бот сразу пришлёт доступ!"
+                    ),
+                }
         updated = self.store.extend_vip_rental(rental.id, bonus_hours, mark_review_bonus=True)
         if updated is None:
             return None
@@ -2493,9 +2537,14 @@ class RobloxVipService:
                     bon_line = f"\n🎁 Бонус +{format_duration_human(bonus_h)} за отзыв 5★: ещё доступен!"
                 else:
                     bon_line = ""
+                link_line = (
+                    f"\n🔗 Ссылка: {srv.invite_link}"
+                    if r.access_mode == "link" and srv and srv.invite_link
+                    else ""
+                )
                 blocks.append(
                     f"🎮 VIP «{sname}» (заказ #{r.order_id})\n"
-                    f"⏱ Осталось: {rem_str} (до {exp_str}){squad_line}{bon_line}"
+                    f"⏱ Осталось: {rem_str} (до {exp_str}){link_line}{squad_line}{bon_line}"
                 )
             elif r.status == "queued":
                 busy = self.store.get_server_busy_rental(r.server_id, exclude_chat_id=chat_id)
@@ -2528,6 +2577,81 @@ class RobloxVipService:
                 )
 
         return "\n\n".join(blocks)
+
+    async def build_chat_link_resend(self, chat_id: str) -> str | None:
+        """Resend active VIP link or current queue status on `/ссылка` or link-repeat request."""
+        rentals = self.store.list_vip_rentals_by_chat(
+            chat_id,
+            statuses=("active", "queued", "waiting_nick", "pending_manual"),
+        )
+        if not rentals:
+            return None
+        servers = {s.id: s for s in self.store.list_vip_servers()}
+        parts: list[str] = []
+        for r in rentals:
+            srv = servers.get(r.server_id)
+            if srv is None:
+                continue
+            if r.status == "active":
+                srv, link = await self.ensure_server_link(srv)
+                exp_str = format_expiry_msk(r.expires_at)
+                if link:
+                    parts.append(
+                        f"🔗 Ваша актуальная ссылка на VIP «{srv.name}» (заказ #{r.order_id}, до {exp_str}):\n"
+                        f"{link}\n"
+                        f"📱 С телефона: скопируйте и откройте через Safari/Chrome или Заметки (если <13 — напишите «добавь в др @ваш_ник»)."
+                    )
+                else:
+                    parts.append(f"⏳ Ссылка на «{srv.name}» скоро будет отправлена продавцом (заказ #{r.order_id}).")
+            elif r.status == "queued":
+                parts.append(self.build_chat_time_status(chat_id))
+                break
+        return "\n\n".join(parts) if parts else None
+
+    async def sync_roblox_vip_servers_and_links(self) -> dict[str, int]:
+        """Auto-discover owned Roblox VIP servers and backfill missing `vip_server_id` / `invite_link` in DB."""
+        cookie = self.get_cookie()
+        if not cookie:
+            return {"found": 0, "updated": 0, "created": 0}
+        found, _ = await self.client.list_my_private_servers(cookie)
+        if not found:
+            return {"found": 0, "updated": 0, "created": 0}
+        existing_by_name = {s.name.strip().lower(): s for s in self.store.list_vip_servers()}
+        updated = 0
+        created = 0
+        for item in found:
+            by_id = self.store.get_vip_server_by_roblox_id(item.vip_server_id)
+            by_name = existing_by_name.get(item.name.strip().lower())
+            match = by_id or by_name
+            if match is not None:
+                if (
+                    not match.vip_server_id
+                    or (item.invite_link and not match.invite_link)
+                    or (item.universe_id and not match.universe_id)
+                ):
+                    self.store.create_or_update_vip_server(
+                        server_id=match.id,
+                        name=match.name,
+                        invite_link=match.invite_link or item.invite_link,
+                        vip_server_id=match.vip_server_id or item.vip_server_id,
+                        universe_id=match.universe_id or item.universe_id,
+                        access_mode=match.access_mode,
+                        max_slots=match.max_slots,
+                        notes=match.notes,
+                    )
+                    updated += 1
+            else:
+                created_srv = self.store.create_or_update_vip_server(
+                    name=item.name,
+                    invite_link=item.invite_link,
+                    vip_server_id=item.vip_server_id,
+                    universe_id=item.universe_id,
+                    access_mode="link",
+                    notes=item.game_name,
+                )
+                existing_by_name[created_srv.name.strip().lower()] = created_srv
+                created += 1
+        return {"found": len(found), "updated": updated, "created": created}
 
     async def cleanup_stale_friends(self, *, max_removals: int = 15) -> dict[str, int]:
         """Remove lingering Roblox friends that have no active, pending, or queued VIP rental."""

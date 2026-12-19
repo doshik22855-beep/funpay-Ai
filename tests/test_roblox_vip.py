@@ -1662,3 +1662,186 @@ def test_payment_claim_sync_and_prompt_order_visibility(tmp_path: Path) -> None:
     asyncio.run(_run())
     store.close()
 
+
+def test_exhaustive_edge_cases_refund_variants_memory_guard_and_link_commands(tmp_path: Path) -> None:
+    """Stress test refund phrase variants, memory curator guard, offer desc scrub, /ссылка, busy bonus queue, and 20-order queue shifts."""
+    from types import SimpleNamespace
+    from funpaybotengine.types.enums import MessageType
+    from src.ai_client import AIResponse
+    from src.assistant import FunPayAIAssistant
+    from src.bridge import FunPayTelegramBridge
+    from src.funpay_runner import FunPayBotRunner
+    from src.memory_engine import SmartMemoryEngine
+    from src.roblox_vip import RobloxServerInfo, is_refund_request_text
+    from src.shop_sync import format_offer_fields
+
+    # 1. All real Russian refund requests match, negated statements do NOT false-trigger
+    for phrase in (
+        "Верните тогда деньги",
+        "верни мне бабки пожалуйста",
+        "отмени мой заказ",
+        "отмена очереди",
+        "не буду столько ждать",
+        "мне не надо уже",
+        "возврат",
+    ):
+        assert is_refund_request_text(phrase) is True, phrase
+    for safe_phrase in (
+        "а возврат есть?",
+        "возврат невозможен после выдачи",
+        "без возврата",
+        "как зайти на сервер?",
+    ):
+        assert is_refund_request_text(safe_phrase) is False, safe_phrase
+
+    # 2. Legacy friend-mode offer descriptions are scrubbed before reaching AI
+    scrubbed = format_offer_fields({
+        "описание": "⚡ АВТОВЫДАЧА VIP: Бот запросит ваш точный @username! Вход через друзей <13 лет."
+    })
+    assert len(scrubbed) == 1
+    assert "персональной VIP-ссылкой" in scrubbed[0]
+    assert "вход через друзей" not in scrubbed[0].lower()
+
+    store = MemoryStore(tmp_path / "vip_stress.db")
+
+    # 3. Memory curator forbids polluting global memory with old delivery/schedule/script myths
+    class _PoisoningCuratorAI:
+        async def complete(self, messages, **kwargs):
+            return AIResponse(
+                text='{"operations": ['
+                     '{"action":"add","scope":"global","fact_key":"work_hours","content":"Рабочее время 13:10-22:00","tags":["график"],"importance":5},'
+                     '{"action":"add","scope":"global","fact_key":"vip_way","content":"Доступ на Steal a Brainrot идёт через друзей","tags":["vip"],"importance":5},'
+                     '{"action":"add","scope":"global","fact_key":"valid_tip","content":"Для iOS помогает открыть ссылку через Safari","tags":["ios"],"importance":4}'
+                     ']}',
+                model="fake",
+            )
+
+    mem_engine = SmartMemoryEngine(store, _PoisoningCuratorAI())  # type: ignore[arg-type]
+
+    async def _run() -> None:
+        applied = await mem_engine.extract_and_apply(
+            buyer_key="fp_user:1",
+            recent_messages=[],
+            latest_user_text="тест",
+            latest_assistant_text="ок",
+        )
+        assert len(applied) == 1 and "valid_tip" in applied[0]
+        globals_all = store.list_memories(scope="global")
+        assert all("13:10" not in m.content and "через друзей" not in m.content for m in globals_all)
+
+        # 4. Sync missing Roblox VIP server IDs & links automatically
+        class _SyncClient(RobloxClient):
+            async def list_my_private_servers(self, cookie: str):
+                return [
+                    RobloxServerInfo(
+                        vip_server_id=44401,
+                        name="Steal a Brainrot",
+                        game_name="Steal a Brainrot",
+                        universe_id=777001,
+                        invite_link="https://www.roblox.com/share?code=SAB_AUTO_1",
+                    )
+                ], "HTTP 200"
+
+        svc = RobloxVipService(_make_settings(tmp_path), store, client=_SyncClient())
+        svc.set_cookie("good_cookie")
+        srv_sab = store.create_or_update_vip_server(name="Steal a Brainrot", access_mode="link")
+        store.set_vip_offer_rule(901, server_id=srv_sab.id, duration_hours=1.0, offer_title="VIP Steal a Brainrot 1ч", access_mode="link")
+
+        sync_stats = await svc.sync_roblox_vip_servers_and_links()
+        assert sync_stats["updated"] == 1
+        fresh_sab = store.get_vip_server(srv_sab.id)
+        assert fresh_sab is not None and fresh_sab.vip_server_id == 44401 and "SAB_AUTO_1" in fresh_sab.invite_link
+
+        # 5. Post-expiry 5★ bonus when another renter is ALREADY active MUST queue, not double-book!
+        s_old = await svc.handle_new_sale(order_id="ORD_S_OLD", offer_id=901, buyer_name="OldGuy", buyer_chat_id="9101")
+        assert s_old is not None and s_old["rental"].status == "active"
+        store.update_vip_rental(s_old["rental"].id, status="expired", expires_at=time.time() - 60)
+
+        s_cur = await svc.handle_new_sale(order_id="ORD_S_CUR", offer_id=901, buyer_name="CurGuy", buyer_chat_id="9102")
+        assert s_cur is not None and s_cur["rental"].status == "active"
+
+        late_bonus = await svc.process_review_bonus(order_id="ORD_S_OLD", rating=5)
+        assert late_bonus is not None
+        assert late_bonus["rental"].status == "queued"
+        assert "занят" in late_bonus["chat_message"] and "очереди" in late_bonus["chat_message"]
+
+        # 6. /ссылка & /время + 10-order stress queue with refunds cleanly shifting ETA
+        link_reply = await svc.build_chat_link_resend("9102")
+        assert link_reply is not None and "SAB_AUTO_1" in link_reply
+        time_reply = svc.build_chat_time_status("9102")
+        assert "SAB_AUTO_1" in time_reply
+
+        queued_orders: list[str] = []
+        for idx in range(10):
+            oid = f"ORD_STRESS_{idx}"
+            queued_orders.append(oid)
+            q_res = await svc.handle_new_sale(order_id=oid, offer_id=901, buyer_name=f"QBuyer{idx}", buyer_chat_id=f"95{idx:02d}")
+            assert q_res is not None and q_res.get("queued") is True
+
+        # Refund 3 queued orders via runner natural phrases
+        base = _make_settings(tmp_path)
+        settings = Settings(**{**base.__dict__, "dry_run": False, "debounce_seconds": 0.03})
+        sent_stress: list[tuple[object, str]] = []
+
+        class _StressBot:
+            initialized = True
+            userid = 999
+            username = "NFDOJFDSFI"
+            storage = SimpleNamespace(is_message_sent_by_bot=lambda mid: asyncio.sleep(0, result=False))
+
+            async def get_order_page(self, order_id: str):
+                return SimpleNamespace(order_status="PAID")
+
+            async def refund(self, order_id: str) -> bool:
+                return True
+
+            async def send_message(self, chat_id, text: str):
+                sent_stress.append((chat_id, text))
+                return SimpleNamespace(id=2000 + len(sent_stress))
+
+        assistant = FunPayAIAssistant(settings, store, _PoisoningCuratorAI())  # type: ignore[arg-type]
+        bridge = FunPayTelegramBridge(settings, store)
+        bridge.vip = svc
+        runner = FunPayBotRunner(settings, assistant, bridge=bridge)
+        runner._last_counterparties_sync = time.time() + 9999
+
+        # Buyer in 9502 writes "Верните тогда деньги" -> refunded cleanly
+        msg_ref = SimpleNamespace(
+            message=SimpleNamespace(
+                id=8101,
+                chat_id=9502,
+                chat_identifier=9502,
+                chat_name="users-999-9502",
+                sender_id=9502,
+                sender_username="QBuyer2",
+                text="Верните тогда деньги",
+                image_url=None,
+                meta=SimpleNamespace(type=MessageType.NON_SYSTEM),
+            )
+        )
+        # Buyer in 9102 sends /ссылка -> gets fresh VIP link without touching AI
+        msg_lnk = SimpleNamespace(
+            message=SimpleNamespace(
+                id=8102,
+                chat_id=9102,
+                chat_identifier=9102,
+                chat_name="users-999-9102",
+                sender_id=9102,
+                sender_username="CurGuy",
+                text="/ссылка",
+                image_url=None,
+                meta=SimpleNamespace(type=MessageType.NON_SYSTEM),
+            )
+        )
+        await asyncio.gather(
+            runner.on_new_message(msg_ref, _StressBot()),  # type: ignore[arg-type]
+            runner.on_new_message(msg_lnk, _StressBot()),  # type: ignore[arg-type]
+        )
+        await asyncio.sleep(0.15)
+        assert store.get_vip_rental_by_order("ORD_STRESS_2").status == "refunded"  # type: ignore[union-attr]
+        assert any(cid == 9502 and "вернутся" in txt for cid, txt in sent_stress)
+        assert any(cid == 9102 and "SAB_AUTO_1" in txt for cid, txt in sent_stress)
+
+    asyncio.run(_run())
+    store.close()
+

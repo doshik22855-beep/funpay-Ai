@@ -29,6 +29,20 @@ _GENERIC_STEMS = {
     "аккау", "товар", "заказ", "покуп", "оплат", "помощ", "работ", "быстр",
 }
 
+_FORBIDDEN_GLOBAL_MEMORY_MARKERS = (
+    "через друзей",
+    "в друзья",
+    "заявку в друзья",
+    "servers -> private servers",
+    "private servers",
+    "рабочее время",
+    "13:10",
+    "сервер общий",
+    "простенький скрипт",
+    "скрипт на python",
+    "скрипт на пайтон",
+)
+
 
 def _stem_token(word: str) -> str:
     """Lightweight Russian/Latin prefix normalization for fuzzy keyword matching."""
@@ -261,6 +275,10 @@ class SmartMemoryEngine:
 
             if not fact_key or not content:
                 continue
+            if scope == "global":
+                low_mem = f"{fact_key} {content}".lower()
+                if any(marker in low_mem for marker in _FORBIDDEN_GLOBAL_MEMORY_MARKERS):
+                    continue
 
             if action == "update" and isinstance(target_id, int):
                 rec = self._store.get_memory(target_id)

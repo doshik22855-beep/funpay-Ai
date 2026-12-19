@@ -197,6 +197,8 @@ class FunPayBotRunner:
         self._last_reconcile_ts: float = 0.0
         self._reconcile_backoff_until: float = 0.0
         self._last_claim_sync_ts: float = 0.0
+        self._last_roblox_sync_ts: float = 0.0
+        self._last_ai_reply_by_chat: dict[str, tuple[float, str]] = {}
         if bridge is not None:
             bridge.register_batch_canceller(self.cancel_chat_batch)
 
@@ -1095,6 +1097,25 @@ class FunPayBotRunner:
                 )
                 return
 
+            # Buyer `/ссылка` or explicit repeat-link request resends active VIP link immediately
+            if combined_text and not paused and (
+                re.fullmatch(r"[/!](?:ссылк\w*|link)", combined_text.strip(), re.IGNORECASE)
+                or re.search(r"(?:скинь|дай|повтори|пришли)\s+(?:ещ[её]\s+раз\s+)?(?:ту\s+же\s+)?ссылк\w*(?:\s+ещ[её]\s+раз)?", combined_text, re.IGNORECASE)
+            ):
+                link_text = await self.vip.build_chat_link_resend(chat_key)
+                if link_text:
+                    await self._deliver_vip_chat_payload(
+                        bot=bot,
+                        batch=batch,
+                        chat_key=chat_key,
+                        buyer_key=buyer_key,
+                        buyer_name=buyer_name,
+                        combined_text=combined_text,
+                        msg_ids=msg_ids,
+                        reply_body=sanitize_for_funpay(link_text),
+                    )
+                    return
+
             # Automatic refund & waitlist/queue removal for unstarted VIP orders (`queued` / `waiting_nick` / `pending_manual`)
             if combined_text and not paused and is_refund_request_text(combined_text):
                 refund_res = await self.vip.process_refund_request(
@@ -1248,7 +1269,12 @@ class FunPayBotRunner:
                     return
                 if self.bridge and self.bridge.paused:
                     return
+                prev_reply = self._last_ai_reply_by_chat.get(chat_key)
+                if prev_reply and (time.time() - prev_reply[0]) < 15.0 and prev_reply[1] == final_text:
+                    logger.info("Skipping duplicate AI reply to chat %s within 15s", chat_key)
+                    return
                 sent = await bot.send_message(chat_id=batch.chat_id, text=final_text)
+                self._last_ai_reply_by_chat[chat_key] = (time.time(), final_text)
                 if sent is not None:
                     self._last_sender_by_chat[chat_key] = (bot.userid, bot.username or "")
                 logger.info(
@@ -1382,6 +1408,12 @@ class FunPayBotRunner:
                 "13:10",
                 "рабочее время",
                 "через друзей",
+                "в друзья",
+                "заявку в друзья",
+                "доступ идёт через",
+                "добавить в друзья",
+                "private servers",
+                "servers -> private",
                 "простенький скрипт",
                 "скрипт на python",
                 "скрипт на пайтон",
@@ -1430,6 +1462,13 @@ class FunPayBotRunner:
             except Exception as exc:
                 logger.warning("Не удалось автоматически загрузить лоты профиля: %s", exc)
             await self._seed_preboot_orders(bot)
+            try:
+                rbx_sync = await self.vip.sync_roblox_vip_servers_and_links()
+                if rbx_sync.get("found"):
+                    logger.info("Roblox VIP синхронизация на старте: %s", rbx_sync)
+            except Exception as exc:
+                logger.debug("Startup Roblox VIP link sync skipped: %s", exc)
+            self._last_roblox_sync_ts = time.time()
             await self._refresh_counterparties(bot, force=True)
 
         startup_sync_task = asyncio.create_task(_startup_background_sync())
@@ -1541,6 +1580,13 @@ class FunPayBotRunner:
                 if time.time() - self._last_reconcile_ts >= 120:
                     self._last_reconcile_ts = time.time()
                     await self._reconcile_recent_paid_sales(bot)
+
+                if time.time() - self._last_roblox_sync_ts >= 3600:
+                    self._last_roblox_sync_ts = time.time()
+                    try:
+                        await self.vip.sync_roblox_vip_servers_and_links()
+                    except Exception as exc:
+                        logger.debug("Hourly Roblox VIP sync failed: %s", exc)
 
                 # Quietly check Roblox cookie health every 30 min (alert max once per 2h)
                 cookie = self.vip.get_cookie()

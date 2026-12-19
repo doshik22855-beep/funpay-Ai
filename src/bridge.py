@@ -842,6 +842,46 @@ class FunPayTelegramBridge:
         updated = self.store.update_vip_rental(rental.id, status="revoke_failed", last_error=res.detail)
         return updated, False, res.detail
 
+    async def force_close_vip_rental(self, rental_id: int) -> tuple[VipRentalRecord | None, bool, str]:
+        """Try Roblox kick/regen, then force-close the rental and advance queue even if Roblox errors."""
+        rental = self.store.get_vip_rental_by_id(rental_id)
+        if rental is None:
+            return None, False, "Аренда не найдена"
+        server = self.store.get_vip_server(rental.server_id)
+        kick_ok = True
+        detail = "Слот освобождён принудительно"
+        if server is not None:
+            try:
+                res = await self.vip.revoke_rental_access(rental, server)
+                kick_ok = res.ok
+                detail = res.detail or detail
+            except Exception as exc:
+                kick_ok = False
+                detail = str(exc)[:140]
+        updated = self.store.update_vip_rental(
+            rental.id,
+            status="revoked",
+            last_error="" if kick_ok else f"Принудительно закрыто ({detail[:100]})",
+        )
+        for m in self.store.list_vip_rental_members(rental.id):
+            self.store.update_vip_rental_member_status(m.id, "revoked")
+        if server is not None:
+            await self.dispatch_next_queued(server)
+        return updated, kick_ok, detail
+
+    async def clear_stuck_vip_rentals(self) -> tuple[int, int]:
+        """Force-close all stuck `revoke_failed` and `pending_manual` rentals and advance queues."""
+        stuck = self.store.list_vip_rentals(statuses=("revoke_failed", "pending_manual"), limit=100)
+        closed = 0
+        kicked = 0
+        for r in stuck:
+            upd, ok, _ = await self.force_close_vip_rental(r.id)
+            if upd is not None:
+                closed += 1
+                if ok:
+                    kicked += 1
+        return closed, kicked
+
     async def broadcast_confirm_reminders(self) -> dict[str, Any]:
         """Remind buyers whose VIP rental already expired/finished to confirm their unconfirmed PAID FunPay orders."""
         if self._fp_bot is None:

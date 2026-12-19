@@ -1960,3 +1960,116 @@ def test_tg_confirm_order_reminder_broadcast(tmp_path: Path) -> None:
     asyncio.run(_run())
     store.close()
 
+
+def test_force_close_clear_stuck_and_stale_completed_cleanup(tmp_path: Path) -> None:
+    """Verify force_close/clear_stuck free slots even on Roblox error and auto-close stale COMPLETED pending orders."""
+    from types import SimpleNamespace
+    from funpaybotengine.types.enums import OrderStatus
+    from src.ai_client import AIResponse
+    from src.assistant import FunPayAIAssistant
+    from src.bridge import FunPayTelegramBridge
+    from src.funpay_runner import FunPayBotRunner
+    from src.telegram_bot import TelegramAssistantBot
+
+    base = _make_settings(tmp_path)
+    settings = Settings(**{**base.__dict__, "dry_run": False})
+    store = MemoryStore(settings.memory_db_path)
+
+    class _NoopAI:
+        async def complete(self, messages, **kwargs):
+            return AIResponse(text="ok", model="fake")
+
+    class _FailingRevokeClient(_StubRobloxClient):
+        async def revoke_friend(self, cookie: str, target_user_id: int) -> RobloxActionResult:
+            return RobloxActionResult(ok=False, action="unfriend", detail="Roblox captcha", captcha_required=True)
+
+    assistant = FunPayAIAssistant(settings, store, _NoopAI())  # type: ignore[arg-type]
+    bridge = FunPayTelegramBridge(settings, store)
+    bridge.vip = RobloxVipService(settings, store, client=_FailingRevokeClient())
+    bridge.vip.set_cookie("good_cookie")
+    tg = TelegramAssistantBot(settings, assistant, bridge=bridge)
+
+    srv_yba = store.create_or_update_vip_server(name="YBA", access_mode="link", invite_link="https://www.roblox.com/share?code=YBA_LINK")
+    srv_bf = store.create_or_update_vip_server(name="Blox Fruits", access_mode="friend")
+
+    r_pending = store.create_vip_rental(
+        order_id="ORD_PEND",
+        server_id=srv_yba.id,
+        offer_id=1,
+        buyer_name="FreeBebra",
+        buyer_chat_id="901",
+        roblox_username="Free_Bebra",
+        roblox_user_id=7701,
+        access_mode="friend",
+        duration_hours=1.0,
+        status="pending_manual",
+    )
+    assert r_pending is not None
+    # Backdate created_at by 3h to simulate stale confirmed order
+    store._execute("UPDATE vip_rentals SET created_at = ? WHERE id = ?;", (time.time() - 10800, r_pending.id))
+
+    store.create_vip_rental(
+        order_id="ORD_Q_YBA",
+        server_id=srv_yba.id,
+        offer_id=1,
+        buyer_name="abobac228",
+        buyer_chat_id="902",
+        access_mode="link",
+        duration_hours=24.0,
+        status="queued",
+    )
+    r_failed = store.create_vip_rental(
+        order_id="ORD_REV_FAIL",
+        server_id=srv_bf.id,
+        offer_id=2,
+        buyer_name="McGuy",
+        buyer_chat_id="903",
+        roblox_username="McmahonSylvia07",
+        roblox_user_id=7702,
+        access_mode="friend",
+        duration_hours=3.0,
+        status="revoke_failed",
+    )
+    assert r_failed is not None
+
+    # TG UI exposes both clear_stuck & force_close buttons
+    _, list_kb = tg._render_vip_rentals("active")
+    _, detail_kb = tg._render_vip_rental_detail(r_failed.id)
+    assert any(b.callback_data == "vip:clear_stuck" for row in list_kb.inline_keyboard for b in row)
+    assert any(b.callback_data == f"vip:force_close:{r_failed.id}" for row in detail_kb.inline_keyboard for b in row)
+
+    sent_fp: list[tuple[object, str]] = []
+
+    class _FakeFpBot:
+        async def get_order_page(self, order_id: str):
+            return SimpleNamespace(order_status="PAID")
+
+        async def get_sales(self):
+            return SimpleNamespace(
+                orders=[
+                    SimpleNamespace(id="ORD_PEND", status=OrderStatus.COMPLETED, title="VIP YBA 1ч", counterparty=SimpleNamespace(username="FreeBebra")),
+                ]
+            )
+
+        async def send_message(self, chat_id, text: str):
+            sent_fp.append((chat_id, text))
+            return SimpleNamespace(id=777 + len(sent_fp))
+
+    bridge.attach_funpay_bot(_FakeFpBot())  # type: ignore[arg-type]
+    runner = FunPayBotRunner(settings, assistant, bridge=bridge)
+
+    async def _run() -> None:
+        # 1. Stale COMPLETED pending_manual order auto-closes AND advances queued abobac228!
+        await runner._reconcile_recent_paid_sales(_FakeFpBot())  # type: ignore[arg-type]
+        assert store.get_vip_rental_by_order("ORD_PEND").status == "expired"  # type: ignore[union-attr]
+        assert store.get_vip_rental_by_order("ORD_Q_YBA").status == "active"  # type: ignore[union-attr]
+        assert any(cid == 902 and "YBA_LINK" in txt for cid, txt in sent_fp)
+
+        # 2. clear_stuck force-closes remaining revoke_failed rental even when Roblox fails
+        closed, kicked = await bridge.clear_stuck_vip_rentals()
+        assert closed == 1 and kicked == 0
+        assert store.get_vip_rental_by_id(r_failed.id).status == "revoked"  # type: ignore[union-attr]
+
+    asyncio.run(_run())
+    store.close()
+

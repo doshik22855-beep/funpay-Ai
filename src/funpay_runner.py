@@ -643,16 +643,19 @@ class FunPayBotRunner:
         return False
 
     def _sync_refunded_orders_from_sales(self, sales: object) -> int:
-        """Remove any queued/pending VIP rentals whose FunPay order status is already REFUNDED."""
+        """Remove refunded queue items and auto-close stale COMPLETED stuck rentals (`pending_manual`/`revoke_failed`)."""
         cleared = 0
+        now = time.time()
+        freed_server_ids: set[int] = set()
         for o in (getattr(sales, "orders", None) or [])[:50]:
-            if getattr(o, "status", None) != OrderStatus.REFUNDED:
-                continue
+            st = getattr(o, "status", None)
             oid = str(getattr(o, "id", "") or "").strip()
             if not oid:
                 continue
             r = self.vip.store.get_vip_rental_by_order(oid)
-            if r is not None and r.status in {"queued", "waiting_nick", "pending_manual"}:
+            if r is None:
+                continue
+            if st == OrderStatus.REFUNDED and r.status in {"queued", "waiting_nick", "pending_manual"}:
                 self.vip.store.update_vip_rental(
                     r.id,
                     status="refunded",
@@ -662,6 +665,20 @@ class FunPayBotRunner:
                     self.vip.store.update_vip_rental_member_status(m.id, "revoked")
                 cleared += 1
                 logger.info("💸 Удалили возвращённый заказ #%s (%s) из очереди VIP", oid, r.buyer_name)
+            elif st == OrderStatus.COMPLETED and r.status in {"pending_manual", "waiting_nick", "revoke_failed"}:
+                min_age = max(3600.0, float(r.duration_hours) * 3600.0)
+                if (now - float(r.created_at)) >= min_age:
+                    self.vip.store.update_vip_rental(
+                        r.id,
+                        status="expired",
+                        last_error="",
+                    )
+                    for m in self.vip.store.list_vip_rental_members(r.id):
+                        self.vip.store.update_vip_rental_member_status(m.id, "expired")
+                    freed_server_ids.add(r.server_id)
+                    cleared += 1
+                    logger.info("🧹 Автозакрыт старый подтверждённый заказ #%s (%s, %s)", oid, r.buyer_name, r.status)
+        self._pending_freed_servers = getattr(self, "_pending_freed_servers", set()) | freed_server_ids
         return cleared
 
     async def _seed_preboot_orders(self, bot: Bot) -> None:
@@ -675,6 +692,14 @@ class FunPayBotRunner:
             logger.debug("Pre-boot get_sales seed skipped: %s", exc)
             return
         self._sync_refunded_orders_from_sales(sales)
+        for sid in list(getattr(self, "_pending_freed_servers", set())):
+            self._pending_freed_servers.discard(sid)
+            srv = self.vip.store.get_vip_server(sid)
+            if srv is not None:
+                if self.bridge:
+                    await self.bridge.dispatch_next_queued(srv)
+                else:
+                    await self.vip.activate_next_queued_rental(srv, bot=bot)
         for o in (getattr(sales, "orders", None) or [])[:40]:
             oid = str(getattr(o, "id", "") or "").strip()
             if not oid or getattr(o, "status", None) != OrderStatus.PAID:
@@ -704,6 +729,14 @@ class FunPayBotRunner:
             return 0
 
         self._sync_refunded_orders_from_sales(sales)
+        for sid in list(getattr(self, "_pending_freed_servers", set())):
+            self._pending_freed_servers.discard(sid)
+            srv = self.vip.store.get_vip_server(sid)
+            if srv is not None:
+                if self.bridge:
+                    await self.bridge.dispatch_next_queued(srv)
+                else:
+                    await self.vip.activate_next_queued_rental(srv, bot=bot)
         recovered = 0
         for o in (getattr(sales, "orders", None) or [])[:15]:
             if getattr(o, "status", None) != OrderStatus.PAID:

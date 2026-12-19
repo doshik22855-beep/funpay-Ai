@@ -852,6 +852,8 @@ class TelegramAssistantBot:
                         callback_data=f"vip:rview:{r.id}",
                     )
                 ])
+        if any(r.status in {"revoke_failed", "pending_manual"} for r in rentals):
+            rows.append([InlineKeyboardButton(text="🧹 Освободить зависшие (кик + закрыть)", callback_data="vip:clear_stuck")])
         rows.append([
             InlineKeyboardButton(
                 text="📜 Все (вкл. завершённые)" if mode != "all" else "🟢 Только активные",
@@ -900,6 +902,10 @@ class TelegramAssistantBot:
             InlineKeyboardButton(text="⛔ Кикнуть / завершить", callback_data=f"vip:revoke:{r.id}"),
             InlineKeyboardButton(text="⬅️ К арендаторам", callback_data="vip:rentals:active"),
         ])
+        if r.status in {"active", "waiting_nick", "queued", "pending_manual", "revoke_failed"}:
+            rows.append([
+                InlineKeyboardButton(text="🗑 Закрыть принудительно (освободить слот)", callback_data=f"vip:force_close:{r.id}"),
+            ])
         return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
     async def cmd_vip(self, message: Message) -> None:
@@ -2132,6 +2138,28 @@ class TelegramAssistantBot:
                 text, kb = self._render_vip_rental_detail(rid)
                 await self._safe_edit(callback, text, kb)
                 await callback.answer("Отмечено как завершённое")
+                return
+            if data.startswith("vip:force_close:"):
+                rid = int(data.split(":", 2)[2])
+                updated, ok, detail = await self.bridge.force_close_vip_rental(rid)
+                if updated is None:
+                    await callback.answer("Аренда не найдена", show_alert=True)
+                    return
+                text, kb = self._render_vip_rentals("active")
+                await self._safe_edit(callback, text, kb)
+                await callback.answer(
+                    f"✅ Слот освобождён! ({'кик OK' if ok else detail[:100]})",
+                    show_alert=True,
+                )
+                return
+            if data == "vip:clear_stuck":
+                closed, kicked = await self.bridge.clear_stuck_vip_rentals()
+                text, kb = self._render_vip_rentals("active")
+                await self._safe_edit(callback, text, kb)
+                await callback.answer(
+                    f"🧹 Освобождено зависших: {closed} (кик в Roblox: {kicked})",
+                    show_alert=True,
+                )
                 return
             if data == "vip:remind_confirm":
                 await callback.answer("⏳ Проверяю неподтверждённые VIP-заказы...")

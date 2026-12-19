@@ -1958,12 +1958,41 @@ class RobloxVipService:
 
         return await self._fulfill_rental_for_user(rental, server, users[0], extra_users=users[1:])
 
-    async def activate_next_queued_rental(self, server: VipServerRecord) -> dict[str, Any] | None:
-        """Promote the earliest `queued` rental on `server.id` once the server becomes free."""
+    async def activate_next_queued_rental(
+        self,
+        server: VipServerRecord,
+        *,
+        bot: Any = None,
+    ) -> dict[str, Any] | None:
+        """Promote the earliest non-refunded `queued` rental on `server.id` once the server becomes free."""
         server = self.store.get_vip_server(server.id) or server
         if self.store.get_server_busy_rental(server.id) is not None:
             return None
-        queued = self.store.get_next_queued_rental(server.id)
+
+        queued = None
+        for _ in range(15):
+            cand = self.store.get_next_queued_rental(server.id)
+            if cand is None:
+                return None
+            if bot is not None and callable(getattr(bot, "get_order_page", None)):
+                try:
+                    page = await bot.get_order_page(cand.order_id)
+                    st = str(getattr(page, "order_status", "") or "").upper()
+                    if "REFUNDED" in st:
+                        self.store.update_vip_rental(
+                            cand.id,
+                            status="refunded",
+                            last_error="Заказ возвращён на FunPay — пропущен в очереди",
+                        )
+                        for m in self.store.list_vip_rental_members(cand.id):
+                            self.store.update_vip_rental_member_status(m.id, "revoked")
+                        logger.info("⏭ Пропускаем возвращённый заказ #%s из очереди на «%s»", cand.order_id, server.name)
+                        continue
+                except Exception:
+                    pass
+            queued = cand
+            break
+
         if queued is None:
             return None
 

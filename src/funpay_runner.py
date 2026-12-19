@@ -640,8 +640,30 @@ class FunPayBotRunner:
             )
         return False
 
+    def _sync_refunded_orders_from_sales(self, sales: object) -> int:
+        """Remove any queued/pending VIP rentals whose FunPay order status is already REFUNDED."""
+        cleared = 0
+        for o in (getattr(sales, "orders", None) or [])[:50]:
+            if getattr(o, "status", None) != OrderStatus.REFUNDED:
+                continue
+            oid = str(getattr(o, "id", "") or "").strip()
+            if not oid:
+                continue
+            r = self.vip.store.get_vip_rental_by_order(oid)
+            if r is not None and r.status in {"queued", "waiting_nick", "pending_manual"}:
+                self.vip.store.update_vip_rental(
+                    r.id,
+                    status="refunded",
+                    last_error="Возвращён на FunPay (синхронизировано)",
+                )
+                for m in self.vip.store.list_vip_rental_members(r.id):
+                    self.vip.store.update_vip_rental_member_status(m.id, "revoked")
+                cleared += 1
+                logger.info("💸 Удалили возвращённый заказ #%s (%s) из очереди VIP", oid, r.buyer_name)
+        return cleared
+
     async def _seed_preboot_orders(self, bot: Bot) -> None:
-        """Mark old pre-boot PAID orders as skipped for catch-up so restart doesn't re-trigger old sales."""
+        """Mark old pre-boot PAID orders as skipped for catch-up and purge already-refunded queue entries."""
         getter = getattr(bot, "get_sales", None)
         if not callable(getter):
             return
@@ -650,6 +672,7 @@ class FunPayBotRunner:
         except Exception as exc:
             logger.debug("Pre-boot get_sales seed skipped: %s", exc)
             return
+        self._sync_refunded_orders_from_sales(sales)
         for o in (getattr(sales, "orders", None) or [])[:40]:
             oid = str(getattr(o, "id", "") or "").strip()
             if not oid or getattr(o, "status", None) != OrderStatus.PAID:
@@ -678,6 +701,7 @@ class FunPayBotRunner:
             logger.debug("Order catch-up get_sales failed: %s", exc)
             return 0
 
+        self._sync_refunded_orders_from_sales(sales)
         recovered = 0
         for o in (getattr(sales, "orders", None) or [])[:15]:
             if getattr(o, "status", None) != OrderStatus.PAID:
@@ -1485,7 +1509,7 @@ class FunPayBotRunner:
                             if self.bridge:
                                 await self.bridge.dispatch_next_queued(server)
                             else:
-                                next_q = await self.vip.activate_next_queued_rental(server)
+                                next_q = await self.vip.activate_next_queued_rental(server, bot=bot)
                                 if next_q is not None and not self.settings.dry_run:
                                     q_chat = getattr(next_q.get("rental"), "buyer_chat_id", None)
                                     q_msg = sanitize_for_funpay(next_q.get("buyer_message", ""))

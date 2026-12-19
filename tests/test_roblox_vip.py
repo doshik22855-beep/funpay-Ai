@@ -1625,6 +1625,40 @@ def test_payment_claim_sync_and_prompt_order_visibility(tmp_path: Path) -> None:
         assert "сделать простенький скрипт на Python" in captured_prompts[0]
         assert any(cid == 7001 for cid, _ in sent_fp)
 
+        # 3. Refunded FunPay order in queue MUST be dropped automatically on sync & skipped by activate_next_queued_rental
+        srv_q = store.create_or_update_vip_server(
+            name="Blox Fruits",
+            access_mode="link",
+            invite_link="https://www.roblox.com/share?code=Q_FRESH",
+        )
+        store.create_vip_rental(
+            order_id="ORD_REF_Q1",
+            server_id=srv_q.id,
+            offer_id=10,
+            buyer_name="RefBuyer1",
+            buyer_chat_id="8001",
+            access_mode="link",
+            duration_hours=2.0,
+            status="queued",
+        )
+        store.create_vip_rental(
+            order_id="ORD_REF_Q2",
+            server_id=srv_q.id,
+            offer_id=10,
+            buyer_name="ValidBuyer2",
+            buyer_chat_id="8002",
+            access_mode="link",
+            duration_hours=2.0,
+            status="queued",
+        )
+        cleared = runner._sync_refunded_orders_from_sales(
+            SimpleNamespace(orders=[SimpleNamespace(id="ORD_REF_Q1", status=OrderStatus.REFUNDED)])
+        )
+        assert cleared == 1
+        assert store.get_vip_rental_by_order("ORD_REF_Q1").status == "refunded"  # type: ignore[union-attr]
+        prom = await runner.vip.activate_next_queued_rental(srv_q)
+        assert prom is not None and prom["rental"].order_id == "ORD_REF_Q2"
+
     asyncio.run(_run())
     store.close()
 

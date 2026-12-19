@@ -805,7 +805,7 @@ class FunPayTelegramBridge:
 
     async def dispatch_next_queued(self, server: VipServerRecord) -> None:
         """Promote and deliver the next queued VIP rental for `server` when a slot frees up."""
-        next_q = await self.vip.activate_next_queued_rental(server)
+        next_q = await self.vip.activate_next_queued_rental(server, bot=self._fp_bot)
         if next_q is None:
             return
         q_rental = next_q.get("rental")

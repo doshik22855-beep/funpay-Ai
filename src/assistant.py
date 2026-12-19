@@ -169,13 +169,14 @@ class FunPayAIAssistant:
                     nick_s = ", ".join(nicks) if nicks else "по ссылке"
                     dur = format_duration_human(r.duration_hours)
                     if r.status == "active":
-                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, АКТИВЕН до {format_expiry_msk(r.expires_at)}): VIP {sname} ({dur}), доступ: {nick_s}")
+                        mode_lbl = "по VIP-ссылке" if r.access_mode == "link" else f"ник: {nick_s}"
+                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, АКТИВЕН до {format_expiry_msk(r.expires_at)}): VIP {sname} ({dur}), {mode_lbl}")
                     elif r.status == "queued":
-                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, В ОЧЕРЕДИ): VIP {sname} ({dur}), доступ: {nick_s}")
+                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ДОСТУП ЕЩЁ НЕ ВЫДАН — В ОЧЕРЕДИ, таймер НЕ тикает): VIP {sname} ({dur}), выдача будет по VIP-ссылке; при желании доступен автовозврат")
                     elif r.status == "waiting_nick":
-                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ЖДЁМ НИК): VIP {sname} ({dur})")
+                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ДОСТУП ЕЩЁ НЕ ВЫДАН — ЖДЁТ ВЫДАЧИ): VIP {sname} ({dur})")
                     elif r.status == "pending_manual":
-                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, НА ПОДТВЕРЖДЕНИИ): VIP {sname} ({dur}), доступ: {nick_s}")
+                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ДОСТУП ЕЩЁ НЕ ВЫДАН — ГОТОВИТСЯ): VIP {sname} ({dur})")
                     elif r.status == "refunded":
                         lines.append(f"- Заказ #{r.order_id} (ВОЗВРАЩЁН): VIP {sname} ({dur})")
                     else:

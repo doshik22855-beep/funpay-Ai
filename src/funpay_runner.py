@@ -1082,8 +1082,8 @@ class FunPayBotRunner:
             paused = bool(self.bridge and self.bridge.paused)
             takeover_rem = get_chat_takeover_remaining(self.assistant.store, chat_key)
 
-            # Buyer `/время` command returns live remaining VIP time & queue ETA immediately
-            if combined_text and not paused and re.fullmatch(r"[/!](?:время|time)", combined_text.strip(), re.IGNORECASE):
+            # Buyer `/время` (or `/dhtvz` wrong-layout) returns live remaining VIP time & queue ETA immediately
+            if combined_text and not paused and re.fullmatch(r"[/!](?:время|time|dhtvz)", combined_text.strip(), re.IGNORECASE):
                 status_text = sanitize_for_funpay(self.vip.build_chat_time_status(chat_key))
                 await self._deliver_vip_chat_payload(
                     bot=bot,
@@ -1097,9 +1097,9 @@ class FunPayBotRunner:
                 )
                 return
 
-            # Buyer `/ссылка` or explicit repeat-link request resends active VIP link immediately
+            # Buyer `/ссылка` (or `/ccskrf` wrong-layout) resends active VIP link immediately
             if combined_text and not paused and (
-                re.fullmatch(r"[/!](?:ссылк\w*|link)", combined_text.strip(), re.IGNORECASE)
+                re.fullmatch(r"[/!](?:ссылк\w*|link|ccskrf)", combined_text.strip(), re.IGNORECASE)
                 or re.search(r"(?:скинь|дай|повтори|пришли)\s+(?:ещ[её]\s+раз\s+)?(?:ту\s+же\s+)?ссылк\w*(?:\s+ещ[её]\s+раз)?", combined_text, re.IGNORECASE)
             ):
                 link_text = await self.vip.build_chat_link_resend(chat_key)

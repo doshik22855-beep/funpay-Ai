@@ -7,6 +7,7 @@ import datetime as dt
 import logging
 import re
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -74,13 +75,24 @@ _REFUND_NEGATED_RE = re.compile(
 )
 
 
+_REFUND_FUZZY_TARGETS = ("возврат", "манибек", "манибэк", "refund")
+
+
 def is_refund_request_text(text: str) -> bool:
-    """Detect explicit buyer requests to cancel / refund an order."""
-    if not text or not _REFUND_REQ_RE.search(text):
+    """Detect explicit or typoed buyer requests to cancel / refund an order."""
+    if not text:
         return False
     if _REFUND_NEGATED_RE.search(text) and "верни" not in text.lower() and "отмен" not in text.lower():
         return False
-    return True
+    if _REFUND_REQ_RE.search(text):
+        return True
+    tokens = re.findall(r"[a-zа-яё]{5,14}", text.lower())
+    if len(tokens) <= 5:
+        for tok in tokens:
+            for target in _REFUND_FUZZY_TARGETS:
+                if tok[0] == target[0] and SequenceMatcher(None, tok, target).ratio() >= 0.80:
+                    return True
+    return False
 
 _STOP_WORDS = {
     "roblox",

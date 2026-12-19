@@ -1684,6 +1684,9 @@ def test_exhaustive_edge_cases_refund_variants_memory_guard_and_link_commands(tm
         "не буду столько ждать",
         "мне не надо уже",
         "возврат",
+        "Воврат",
+        "возрат",
+        "вазврат",
     ):
         assert is_refund_request_text(phrase) is True, phrase
     for safe_phrase in (
@@ -1691,6 +1694,7 @@ def test_exhaustive_edge_cases_refund_variants_memory_guard_and_link_commands(tm
         "возврат невозможен после выдачи",
         "без возврата",
         "как зайти на сервер?",
+        "брат",
     ):
         assert is_refund_request_text(safe_phrase) is False, safe_phrase
 

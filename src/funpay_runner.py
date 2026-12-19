@@ -21,7 +21,7 @@ from funpaybotengine.dispatching.events.builtin_events import (
 from funpaybotengine.dispatching.filters.message_filters import MessageTypeFilter
 from funpaybotengine.runner.config import RunnerConfig
 from funpaybotengine.types import CurrentlyViewingOfferInfo, Message
-from funpaybotengine.types.enums import MessageType, OrderStatus
+from funpaybotengine.types.enums import MessageType
 
 from src.assistant import FunPayAIAssistant
 from src.bridge import (
@@ -31,7 +31,6 @@ from src.bridge import (
 )
 from src.config import Settings
 from src.image_utils import MAX_IMAGE_BYTES, bytes_to_data_url
-from src.roblox_vip import RobloxVipService, format_duration_human, is_refund_request_text
 from src.shop_sync import (
     LOTS_LAST_WATCH_SETTING_KEY,
     fetch_offer_details_summary,
@@ -131,37 +130,6 @@ def _is_system_funpay_notification(
     return False
 
 
-def _parse_title_amount_and_nick(title: str) -> tuple[int, str]:
-    """Extract quantity and trailing character nick from FunPay order preview title when order page fails."""
-    qty = 1
-    nick = ""
-    raw = (title or "").strip()
-    if not raw:
-        return qty, nick
-    m_qty = re.search(r",\s*(\d+)\s*шт\.?(?:,\s*(.+))?$", raw, re.IGNORECASE)
-    if m_qty:
-        try:
-            qty = max(1, int(m_qty.group(1)))
-        except ValueError:
-            qty = 1
-        tail = (m_qty.group(2) or "").strip()
-        if tail and tail not in {"-", "—", ".", "none"} and not re.search(r"[₽$€]", tail):
-            nick = tail
-    return qty, nick
-
-
-def _is_fresh_order_date_text(date_text: str) -> bool:
-    low = (date_text or "").strip().lower()
-    if not low:
-        return False
-    if "только что" in low or "секунд" in low:
-        return True
-    m_min = re.search(r"(\d+)\s*минут", low)
-    if m_min and int(m_min.group(1)) <= 5:
-        return True
-    return False
-
-
 def _is_private_chat(message: Message) -> bool:
     """Ensure we only respond in private buyer-seller chats, never public/flood chats."""
     if isinstance(message.chat_id, int):
@@ -182,7 +150,6 @@ class FunPayBotRunner:
         self.settings = settings
         self.assistant = assistant
         self.bridge = bridge
-        self.vip = bridge.vip if bridge is not None else RobloxVipService(settings, assistant.store)
         self._batches: dict[str, _PendingBatch] = {}
         self._chat_locks: dict[str, asyncio.Lock] = {}
         self._ingress_locks: dict[str, asyncio.Lock] = {}
@@ -194,10 +161,8 @@ class FunPayBotRunner:
         self._sales_buyer_usernames: set[str] = set()
         self._last_counterparties_sync: float = 0.0
         self._offer_details_cache: dict[int, tuple[float, list[str]]] = {}
-        self._last_reconcile_ts: float = 0.0
         self._reconcile_backoff_until: float = 0.0
         self._last_claim_sync_ts: float = 0.0
-        self._last_roblox_sync_ts: float = 0.0
         self._last_ai_reply_by_chat: dict[str, tuple[float, str]] = {}
         if bridge is not None:
             bridge.register_batch_canceller(self.cancel_chat_batch)
@@ -510,10 +475,7 @@ class FunPayBotRunner:
         order_chat_id: int | str | None = event_chat_id
         auto_delivered = False
         order_sub_id: int | None = None
-        fallback_amt, fallback_nick = _parse_title_amount_and_nick(title)
-        order_amount: int = fallback_amt
         order_short_title: str = title
-        initial_nick: str = fallback_nick
 
         order_page = await self._fetch_order_page_safe(event, bot, order_id)
         if order_page is not None:
@@ -522,19 +484,9 @@ class FunPayBotRunner:
                 order_chat_id = page_chat_id
             auto_delivered = bool(getattr(order_page, "delivered_goods", None))
             order_sub_id = getattr(order_page, "order_subcategory_id", None)
-            raw_amt = getattr(order_page, "amount", None)
-            if isinstance(raw_amt, int) and raw_amt > 0:
-                order_amount = raw_amt
             short_d = getattr(order_page, "short_description", None)
             if short_d:
                 order_short_title = str(short_d)
-            order_data = getattr(order_page, "data", None)
-            if isinstance(order_data, dict):
-                for key_name in ("имя персонажа", "ник", "никнейм", "username", "nickname", "character name"):
-                    val = str(order_data.get(key_name) or "").strip()
-                    if val and val not in {"-", "—", "none"}:
-                        initial_nick = val
-                        break
 
         if order_chat_id is None and buyer_name and callable(getattr(bot, "get_chat_by_name", None)):
             try:
@@ -578,13 +530,11 @@ class FunPayBotRunner:
             )
 
         custom_post_msg = ""
-        matched_offer_id: int | None = None
         lookup_title = order_short_title or title
         if self.bridge and lookup_title:
             matched = self.bridge.find_offer_by_title(lookup_title, sub_id=order_sub_id) or self.bridge.find_offer_by_title(title, sub_id=order_sub_id)
             if matched:
                 oid = int(matched["offer_id"])
-                matched_offer_id = oid
                 sid = int(matched["sub_id"])
                 custom_post_msg = self.bridge.get_lot_post_message(oid)
                 if matched.get("auto_delivery"):
@@ -595,36 +545,6 @@ class FunPayBotRunner:
                             await self.bridge.notify_low_stock([stock_info])
                     except Exception:
                         pass
-
-        vip_sale_res = None
-        if order_chat_id is not None:
-            vip_sale_res = await self.vip.handle_new_sale(
-                order_id=order_id,
-                offer_id=matched_offer_id,
-                buyer_name=buyer_name,
-                buyer_chat_id=str(order_chat_id),
-                offer_title=lookup_title,
-                quantity=order_amount,
-                initial_nick=initial_nick,
-            )
-        if vip_sale_res is not None:
-            self.assistant.store.set_setting(f"greeted_order_{order_id}", "1")
-            bmsg = sanitize_for_funpay(vip_sale_res["buyer_message"])
-            if bmsg:
-                if self.settings.dry_run:
-                    logger.info("[DRY_RUN] VIP sale msg to %s:\n%s", order_chat_id, bmsg)
-                else:
-                    try:
-                        await bot.send_message(chat_id=order_chat_id, text=bmsg)
-                    except Exception as exc:
-                        logger.warning("Failed to send VIP sale message to %s: %s", order_chat_id, exc)
-            if self.bridge and vip_sale_res.get("admin_notice"):
-                await self.bridge.notify_vip_event(
-                    vip_sale_res["admin_notice"],
-                    rental=vip_sale_res.get("rental"),
-                    show_manual_confirm=bool(vip_sale_res.get("needs_manual")),
-                )
-            return True
 
         if (
             order_chat_id is not None
@@ -642,176 +562,6 @@ class FunPayBotRunner:
             )
         return False
 
-    def _sync_refunded_orders_from_sales(self, sales: object) -> int:
-        """Remove refunded queue items and auto-close stale COMPLETED stuck rentals (`pending_manual`/`revoke_failed`)."""
-        cleared = 0
-        now = time.time()
-        freed_server_ids: set[int] = set()
-        for o in (getattr(sales, "orders", None) or [])[:50]:
-            st = getattr(o, "status", None)
-            oid = str(getattr(o, "id", "") or "").strip()
-            if not oid:
-                continue
-            r = self.vip.store.get_vip_rental_by_order(oid)
-            if r is None:
-                continue
-            if st == OrderStatus.REFUNDED and r.status in {"queued", "waiting_nick", "pending_manual"}:
-                self.vip.store.update_vip_rental(
-                    r.id,
-                    status="refunded",
-                    last_error="Возвращён на FunPay (синхронизировано)",
-                )
-                for m in self.vip.store.list_vip_rental_members(r.id):
-                    self.vip.store.update_vip_rental_member_status(m.id, "revoked")
-                cleared += 1
-                logger.info("💸 Удалили возвращённый заказ #%s (%s) из очереди VIP", oid, r.buyer_name)
-            elif st == OrderStatus.COMPLETED and r.status in {"pending_manual", "waiting_nick", "revoke_failed"}:
-                min_age = max(3600.0, float(r.duration_hours) * 3600.0)
-                if (now - float(r.created_at)) >= min_age:
-                    self.vip.store.update_vip_rental(
-                        r.id,
-                        status="expired",
-                        last_error="",
-                    )
-                    for m in self.vip.store.list_vip_rental_members(r.id):
-                        self.vip.store.update_vip_rental_member_status(m.id, "expired")
-                    freed_server_ids.add(r.server_id)
-                    cleared += 1
-                    logger.info("🧹 Автозакрыт старый подтверждённый заказ #%s (%s, %s)", oid, r.buyer_name, r.status)
-        self._pending_freed_servers = getattr(self, "_pending_freed_servers", set()) | freed_server_ids
-        return cleared
-
-    async def _seed_preboot_orders(self, bot: Bot) -> None:
-        """Mark old pre-boot PAID orders as skipped for catch-up and purge already-refunded queue entries."""
-        getter = getattr(bot, "get_sales", None)
-        if not callable(getter):
-            return
-        try:
-            sales = await getter()
-        except Exception as exc:
-            logger.debug("Pre-boot get_sales seed skipped: %s", exc)
-            return
-        self._sync_refunded_orders_from_sales(sales)
-        for sid in list(getattr(self, "_pending_freed_servers", set())):
-            self._pending_freed_servers.discard(sid)
-            srv = self.vip.store.get_vip_server(sid)
-            if srv is not None:
-                if self.bridge:
-                    await self.bridge.dispatch_next_queued(srv)
-                else:
-                    await self.vip.activate_next_queued_rental(srv, bot=bot)
-        for o in (getattr(sales, "orders", None) or [])[:40]:
-            oid = str(getattr(o, "id", "") or "").strip()
-            if not oid or getattr(o, "status", None) != OrderStatus.PAID:
-                continue
-            if self.vip.store.get_vip_rental_by_order(oid) is not None:
-                continue
-            if self.assistant.store.get_setting(f"vip_merged_order_{oid}"):
-                continue
-            if self.assistant.store.get_setting(f"greeted_order_{oid}") == "1":
-                continue
-            if not _is_fresh_order_date_text(str(getattr(o, "date_text", "") or "")):
-                self.assistant.store.set_setting(f"vip_preboot_order_{oid}", "1")
-
-    async def _reconcile_recent_paid_sales(self, bot: Bot) -> int:
-        """Catch any recent PAID VIP orders missed by FunPay events (e.g. 429 or brief restart)."""
-        if time.time() < self._reconcile_backoff_until:
-            return 0
-        getter = getattr(bot, "get_sales", None)
-        if not callable(getter):
-            return 0
-        try:
-            sales = await getter()
-        except Exception as exc:
-            if "429" in str(exc):
-                self._reconcile_backoff_until = time.time() + 180.0
-            logger.debug("Order catch-up get_sales failed: %s", exc)
-            return 0
-
-        self._sync_refunded_orders_from_sales(sales)
-        for sid in list(getattr(self, "_pending_freed_servers", set())):
-            self._pending_freed_servers.discard(sid)
-            srv = self.vip.store.get_vip_server(sid)
-            if srv is not None:
-                if self.bridge:
-                    await self.bridge.dispatch_next_queued(srv)
-                else:
-                    await self.vip.activate_next_queued_rental(srv, bot=bot)
-        recovered = 0
-        for o in (getattr(sales, "orders", None) or [])[:15]:
-            if getattr(o, "status", None) != OrderStatus.PAID:
-                continue
-            oid = str(getattr(o, "id", "") or "").strip()
-            if not oid:
-                continue
-            if self.vip.store.get_vip_rental_by_order(oid) is not None:
-                continue
-            if self.assistant.store.get_setting(f"vip_merged_order_{oid}"):
-                continue
-            if self.assistant.store.get_setting(f"greeted_order_{oid}") == "1":
-                continue
-            if self.assistant.store.get_setting(f"vip_preboot_order_{oid}") == "1":
-                continue
-            title_low = str(getattr(o, "title", "") or "").lower()
-            if "vip" not in title_low and "вип" not in title_low and "приват" not in title_low:
-                continue
-            try:
-                ok = await self._process_sale_preview(o, bot)
-                if ok:
-                    recovered += 1
-                    logger.info("♻️ Подхвачен пропущенный VIP-заказ #%s", oid)
-            except Exception as exc:
-                logger.debug("Failed to catch up order %s: %s", oid, exc)
-            await asyncio.sleep(0.6)
-        return recovered
-
-    async def _catchup_order_by_id(
-        self,
-        bot: Bot,
-        order_id: str,
-        *,
-        chat_id: int | str | None = None,
-    ) -> bool:
-        """Fetch and deliver a specific order ID from a verified FunPay payment alert."""
-        oid = (order_id or "").strip().upper()
-        if not oid:
-            return False
-        if self.vip.store.get_vip_rental_by_order(oid) is not None:
-            return False
-        if self.assistant.store.get_setting(f"vip_merged_order_{oid}"):
-            return False
-        # Give native NewSaleEvent ~1.5s to process first so we don't duplicate
-        await asyncio.sleep(1.5)
-        if self.vip.store.get_vip_rental_by_order(oid) is not None or self.assistant.store.get_setting(f"vip_merged_order_{oid}"):
-            return False
-        getter = getattr(bot, "get_order_page", None)
-        if not callable(getter):
-            return False
-        try:
-            page = await getter(oid)
-        except Exception as exc:
-            logger.debug("System-alert order catchup %s failed: %s", oid, exc)
-            return False
-        if page is None:
-            return False
-        cp = getattr(page, "counterparty", None) or getattr(page, "buyer", None)
-        data = getattr(page, "data", None) or {}
-        short_d = str(getattr(page, "short_description", "") or data.get("краткое описание") or "")
-        cat = str(data.get("категория") or "")
-        title = short_d or cat or f"Заказ #{oid}"
-        preview = type(
-            "_AlertPreview",
-            (),
-            {
-                "id": oid,
-                "title": title,
-                "counterparty": cp,
-                "total": None,
-            },
-        )()
-        page_chat = getattr(getattr(page, "chat", None), "id", None) or chat_id
-        return await self._process_sale_preview(preview, bot, event_chat_id=page_chat)
-
     async def _sync_chat_recent_sales(
         self,
         bot: Bot,
@@ -819,14 +569,14 @@ class FunPayBotRunner:
         chat_key: str,
         buyer_name: str,
         msg_text: str = "",
-    ) -> bool:
+    ) -> None:
         """On explicit payment claims (`я оплатил`), verify live FunPay sales so AI never misses paid orders."""
         now = time.time()
         if now < self._reconcile_backoff_until or (now - self._last_claim_sync_ts) < 8.0:
-            return False
+            return
         getter = getattr(bot, "get_sales", None)
         if not callable(getter):
-            return False
+            return
         self._last_claim_sync_ts = now
         try:
             sales = await getter()
@@ -834,12 +584,11 @@ class FunPayBotRunner:
             if "429" in str(exc):
                 self._reconcile_backoff_until = time.time() + 180.0
             logger.debug("Payment claim sales check failed: %s", exc)
-            return False
+            return
 
         clean_buyer = (buyer_name or "").strip().lower()
         m_oid = re.search(r"#([A-Z0-9]{5,14})", msg_text or "", re.IGNORECASE)
         mentioned_oid = m_oid.group(1).upper() if m_oid else ""
-        delivered_vip_now = False
 
         for o in (getattr(sales, "orders", None) or [])[:25]:
             oid = str(getattr(o, "id", "") or "").strip()
@@ -861,21 +610,6 @@ class FunPayBotRunner:
                 total_value=float(o_val) if isinstance(o_val, (int, float)) else None,
                 currency=o_cur,
             )
-
-            if (
-                getattr(o, "status", None) == OrderStatus.PAID
-                and self.vip.store.get_vip_rental_by_order(oid) is None
-                and not self.assistant.store.get_setting(f"vip_merged_order_{oid}")
-            ):
-                t_low = o_title.lower()
-                if "vip" in t_low or "вип" in t_low or "приват" in t_low:
-                    try:
-                        cid_arg: int | str = int(chat_key) if str(chat_key).isdigit() else chat_key
-                        if await self._process_sale_preview(o, bot, event_chat_id=cid_arg):
-                            delivered_vip_now = True
-                    except Exception as exc:
-                        logger.debug("Payment claim VIP catchup failed for %s: %s", oid, exc)
-        return delivered_vip_now
 
     async def _fetch_order_page_safe(self, event: object, bot: Bot, order_id: str) -> object | None:
         """Fetch OrderPage via event method if present (NewReviewEvent) or `bot.get_order_page(order_id)`."""
@@ -972,90 +706,8 @@ class FunPayBotRunner:
                     review_text=review_text,
                     ai_reply=ai_reply_sent,
                 )
-                if rating is not None and rating <= 3 and self.bridge.notify_enabled:
-                    await self.bridge.notify_vip_event(
-                        f"🚨 <b>Низкий отзыв ({rating}★) на заказ #{order_id}!</b>\n"
-                        f"Покупатель: {buyer_name}\n"
-                        f"Текст: {review_text or '(без текста)'}\n"
-                        f"<i>Проверьте чат — возможно, можно решить вопрос и покупатель поправит оценку!</i>"
-                    )
-
-            vip_bonus = await self.vip.process_review_bonus(order_id=order_id, rating=rating)
-            if vip_bonus is not None:
-                b_rental = vip_bonus.get("rental")
-                order_chat_id = (
-                    getattr(getattr(order_page, "chat", None), "id", None)
-                    or (b_rental.buyer_chat_id if b_rental else None)
-                )
-                chat_msg = sanitize_for_funpay(vip_bonus.get("chat_message", ""))
-                if order_chat_id and chat_msg:
-                    if self.settings.dry_run:
-                        logger.info("[DRY_RUN] VIP review bonus msg to %s:\n%s", order_chat_id, chat_msg)
-                    else:
-                        try:
-                            cid: int | str = int(order_chat_id) if str(order_chat_id).isdigit() else str(order_chat_id)
-                            await bot.send_message(chat_id=cid, text=chat_msg)
-                        except Exception as exc:
-                            logger.warning("Failed to send VIP review bonus chat message: %s", exc)
-                if self.bridge and b_rental is not None:
-                    b_hrs = format_duration_human(float(vip_bonus.get("bonus_hours", 1.0)))
-                    notice = (
-                        f"🎁 <b>Бонус за отзыв начислен!</b> (+{b_hrs})\n"
-                        f"Заказ: <code>#{order_id}</code> · Roblox: <b>{b_rental.roblox_username or 'по ссылке'}</b>"
-                    )
-                    if vip_bonus.get("regrant_needed"):
-                        notice += "\n⚠️ Аренда уже истекла — добавьте игрока обратно в Roblox и подтвердите!"
-                    await self.bridge.notify_vip_event(
-                        notice,
-                        rental=b_rental,
-                        show_manual_confirm=bool(vip_bonus.get("regrant_needed")),
-                    )
         except Exception as exc:
             logger.exception("Could not process NewReviewEvent: %s", exc)
-
-    async def _deliver_vip_chat_payload(
-        self,
-        *,
-        bot: Bot,
-        batch: _PendingBatch,
-        chat_key: str,
-        buyer_key: str,
-        buyer_name: str,
-        combined_text: str,
-        msg_ids: list[int],
-        reply_body: str,
-    ) -> None:
-        self.assistant.store.upsert_buyer(
-            buyer_key,
-            username=buyer_name,
-            user_id=batch.sender_id,
-            chat_id=chat_key,
-        )
-        self.assistant.store.add_message(
-            buyer_key=buyer_key,
-            chat_id=chat_key,
-            role="user",
-            text=combined_text,
-            sender_name=buyer_name,
-            funpay_msg_id=msg_ids[0] if msg_ids else None,
-        )
-        if reply_body:
-            if self.settings.dry_run:
-                logger.info("[DRY_RUN] VIP reply to %s:\n%s", buyer_name, reply_body)
-            else:
-                try:
-                    sent = await bot.send_message(chat_id=batch.chat_id, text=reply_body)
-                    if sent is not None:
-                        self._last_sender_by_chat[chat_key] = (bot.userid, bot.username or "")
-                except Exception as exc:
-                    logger.warning("Failed to send VIP reply to %s: %s", chat_key, exc)
-            self.assistant.store.add_message(
-                buyer_key=buyer_key,
-                chat_id=chat_key,
-                role="assistant",
-                sender_name=self.settings.funpay_reply_prefix,
-                text=reply_body,
-            )
 
     async def _flush_batch(self, bot: Bot, chat_key: str) -> None:
         await asyncio.sleep(self.settings.debounce_seconds)
@@ -1115,100 +767,13 @@ class FunPayBotRunner:
             paused = bool(self.bridge and self.bridge.paused)
             takeover_rem = get_chat_takeover_remaining(self.assistant.store, chat_key)
 
-            # Buyer `/время` (or `/dhtvz` wrong-layout) returns live remaining VIP time & queue ETA immediately
-            if combined_text and not paused and re.fullmatch(r"[/!](?:время|time|dhtvz)", combined_text.strip(), re.IGNORECASE):
-                status_text = sanitize_for_funpay(self.vip.build_chat_time_status(chat_key))
-                await self._deliver_vip_chat_payload(
-                    bot=bot,
-                    batch=batch,
-                    chat_key=chat_key,
-                    buyer_key=buyer_key,
-                    buyer_name=buyer_name,
-                    combined_text=combined_text,
-                    msg_ids=msg_ids,
-                    reply_body=status_text,
-                )
-                return
-
-            # Buyer `/ссылка` (or `/ccskrf` wrong-layout) resends active VIP link immediately
-            if combined_text and not paused and (
-                re.fullmatch(r"[/!](?:ссылк\w*|link|ccskrf)", combined_text.strip(), re.IGNORECASE)
-                or re.search(r"(?:скинь|дай|повтори|пришли)\s+(?:ещ[её]\s+раз\s+)?(?:ту\s+же\s+)?ссылк\w*(?:\s+ещ[её]\s+раз)?", combined_text, re.IGNORECASE)
-            ):
-                link_text = await self.vip.build_chat_link_resend(chat_key)
-                if link_text:
-                    await self._deliver_vip_chat_payload(
-                        bot=bot,
-                        batch=batch,
-                        chat_key=chat_key,
-                        buyer_key=buyer_key,
-                        buyer_name=buyer_name,
-                        combined_text=combined_text,
-                        msg_ids=msg_ids,
-                        reply_body=sanitize_for_funpay(link_text),
-                    )
-                    return
-
-            # Automatic refund & waitlist/queue removal for unstarted VIP orders (`queued` / `waiting_nick` / `pending_manual`)
-            if combined_text and not paused and is_refund_request_text(combined_text):
-                refund_res = await self.vip.process_refund_request(
-                    chat_id=chat_key,
-                    bot=bot,
-                    dry_run=self.settings.dry_run,
-                )
-                if refund_res is not None:
-                    reply_body = sanitize_for_funpay(refund_res.get("buyer_message", ""))
-                    await self._deliver_vip_chat_payload(
-                        bot=bot,
-                        batch=batch,
-                        chat_key=chat_key,
-                        buyer_key=buyer_key,
-                        buyer_name=buyer_name,
-                        combined_text=combined_text,
-                        msg_ids=msg_ids,
-                        reply_body=reply_body,
-                    )
-                    if self.bridge and refund_res.get("admin_notice"):
-                        await self.bridge.notify_vip_event(
-                            refund_res["admin_notice"],
-                            rental=refund_res.get("rental"),
-                        )
-                    return
-
-            # Paid VIP waiting_nick delivery stays active even if the owner replied manually pre-sale.
-            if combined_text:
-                vip_nick_res = await self.vip.process_buyer_nick_message(
-                    chat_id=chat_key,
-                    text=combined_text,
-                )
-                if vip_nick_res is not None:
-                    reply_body = sanitize_for_funpay(vip_nick_res.get("buyer_message", ""))
-                    await self._deliver_vip_chat_payload(
-                        bot=bot,
-                        batch=batch,
-                        chat_key=chat_key,
-                        buyer_key=buyer_key,
-                        buyer_name=buyer_name,
-                        combined_text=combined_text,
-                        msg_ids=msg_ids,
-                        reply_body=reply_body,
-                    )
-                    if self.bridge and vip_nick_res.get("admin_notice"):
-                        await self.bridge.notify_vip_event(
-                            vip_nick_res["admin_notice"],
-                            rental=vip_nick_res.get("rental"),
-                            show_manual_confirm=bool(vip_nick_res.get("needs_manual")),
-                        )
-                    return
-
             if not paused and combined_text and _PAYMENT_CLAIM_RE.search(combined_text):
-                if await self._sync_chat_recent_sales(
+                await self._sync_chat_recent_sales(
                     bot,
                     chat_key=chat_key,
                     buyer_name=buyer_name,
                     msg_text=combined_text,
-                ):
-                    return
+                )
 
             if paused or takeover_rem > 0:
                 self.assistant.store.upsert_buyer(
@@ -1343,10 +908,6 @@ class FunPayBotRunner:
             return
 
         if _is_system_funpay_notification(message, msg_text=msg_text):
-            if msg_text and _is_verified_system_sender(message):
-                m_paid = _PAID_NOTICE_RE.search(msg_text)
-                if m_paid:
-                    self._spawn_bg(self._catchup_order_by_id(bot, m_paid.group(1), chat_id=message.chat_identifier))
             logger.debug("Skipping FunPay system notification in chat %s: %s", message.chat_identifier, msg_text[:80])
             return
 
@@ -1361,10 +922,6 @@ class FunPayBotRunner:
 
         sender_id, sender_username = await self._resolve_sender(bot, message)
         if _is_system_funpay_notification(message, sender_id, sender_username, msg_text):
-            if msg_text and _is_verified_system_sender(message, sender_id, sender_username):
-                m_paid = _PAID_NOTICE_RE.search(msg_text)
-                if m_paid:
-                    self._spawn_bg(self._catchup_order_by_id(bot, m_paid.group(1), chat_id=message.chat_identifier))
             logger.debug("Skipping FunPay notification after sender resolution in chat %s", message.chat_identifier)
             return
         if await bot.storage.is_message_sent_by_bot(message.id):
@@ -1433,75 +990,25 @@ class FunPayBotRunner:
 
         purged = self.assistant.store.purge_memories_by_substrings(
             (
-                "сервер общий",
-                "другие арендаторы",
-                "почти пустой",
-                "пусто или почти",
-                "пустой или почти",
                 "13:10",
                 "рабочее время",
-                "через друзей",
-                "в друзья",
-                "заявку в друзья",
-                "доступ идёт через",
-                "добавить в друзья",
-                "private servers",
-                "servers -> private",
                 "простенький скрипт",
                 "скрипт на python",
                 "скрипт на пайтон",
             )
         )
         if purged:
-            logger.info("Очищено устаревших записей памяти (про общий сервер): %d", purged)
+            logger.info("Очищено устаревших записей памяти: %d", purged)
 
         catalog_path = self.settings.shop_knowledge_path.parent / "lots_catalog.md"
-        # Seed VIP bindings immediately (0ms) from DB cache or local lots_catalog.md so event loop starts without 45s delay
-        cached_idx = load_lots_index(self.assistant.store)
-        if not cached_idx and catalog_path.exists():
-            try:
-                seed_idx: list[dict[str, object]] = []
-                for line in catalog_path.read_text(encoding="utf-8").splitlines():
-                    m_lot = re.match(r"^-\s*\[#(\d+)\]\s*(.+?)(?:\s+—\s+.+)?$", line.strip())
-                    if m_lot:
-                        seed_idx.append({"offer_id": int(m_lot.group(1)), "title": m_lot.group(2), "sub_name": ""})
-                cached_idx = seed_idx
-            except Exception as exc:
-                logger.debug("Failed to seed VIP lots from %s: %s", catalog_path, exc)
-        if cached_idx:
-            vip_created, vip_bound = self.vip.sync_servers_from_lots_index(cached_idx, only_missing=True)
-            if vip_created or vip_bound:
-                logger.info(
-                    "Мгновенная пред-привязка VIP на старте: серверов=%d, привязок=%d",
-                    vip_created,
-                    vip_bound,
-                )
-
-        mig_s, mig_r = self.vip.migrate_all_to_link_mode()
-        if mig_s or mig_r:
-            logger.info("Переключено на режим VIP-ссылки с регенерацией: серверов=%d, лотов=%d", mig_s, mig_r)
 
         async def _startup_background_sync() -> None:
             """Sync full offer catalog and counterparty list in background without blocking listen_events."""
             try:
                 count = await sync_profile_lots(bot, catalog_path, store=self.assistant.store)
                 logger.info("Фоновая синхронизация лотов завершена (%s): %d", catalog_path, count)
-                vip_c, vip_b = self.vip.sync_servers_from_lots_index(
-                    load_lots_index(self.assistant.store),
-                    only_missing=True,
-                )
-                if vip_c or vip_b:
-                    logger.info("Допривязка VIP после фоновой синхронизации: серверов=%d, лотов=%d", vip_c, vip_b)
             except Exception as exc:
                 logger.warning("Не удалось автоматически загрузить лоты профиля: %s", exc)
-            await self._seed_preboot_orders(bot)
-            try:
-                rbx_sync = await self.vip.sync_roblox_vip_servers_and_links()
-                if rbx_sync.get("found"):
-                    logger.info("Roblox VIP синхронизация на старте: %s", rbx_sync)
-            except Exception as exc:
-                logger.debug("Startup Roblox VIP link sync skipped: %s", exc)
-            self._last_roblox_sync_ts = time.time()
             await self._refresh_counterparties(bot, force=True)
 
         startup_sync_task = asyncio.create_task(_startup_background_sync())
@@ -1527,138 +1034,12 @@ class FunPayBotRunner:
                         try:
                             cnt, changes = await sync_and_watch_lots(bot, catalog_path, self.assistant.store)
                             logger.info("Слежка за лотами: проверено %d шт., изменений: %d", cnt, len(changes))
-                            self.vip.sync_servers_from_lots_index(
-                                load_lots_index(self.assistant.store),
-                                only_missing=True,
-                            )
                             if changes and self.bridge:
                                 await self.bridge.notify_lot_changes(changes, cnt)
                             if self.bridge:
                                 await self.bridge.check_and_notify_low_stock(threshold=2)
                         except Exception as exc:
                             logger.debug("Lots watch tick failed: %s", exc)
-
-                try:
-                    to_remind, to_expire = await self.vip.find_due_events()
-                    lots_idx = load_lots_index(self.assistant.store) if to_remind else []
-                    for rental, server in to_remind:
-                        self.assistant.store.update_vip_rental(rental.id, reminded_at=time.time())
-                        if rental.buyer_chat_id:
-                            bonus_h = self.vip.get_review_bonus_hours()
-                            rem_hint = ""
-                            if not rental.review_bonus_granted and bonus_h > 0:
-                                rem_hint = f"\n🎁 Успейте оставить отзыв 5★ прямо сейчас — бот сразу добавит +{format_duration_human(bonus_h)} к таймеру!"
-                            upsell_line = self.vip.build_expiry_upsell_text(server.id, lots_idx)
-                            msg = (
-                                f"⏳ Напоминание: ваша аренда VIP-сервера «{server.name}» скоро заканчивается! "
-                                f"Проверить остаток можно командой /время.{upsell_line}{rem_hint}"
-                            )
-                            if self.bridge:
-                                await self.bridge.send_funpay_bot_message(rental.buyer_chat_id, msg)
-                            elif not self.settings.dry_run:
-                                cid = int(rental.buyer_chat_id) if rental.buyer_chat_id.isdigit() else rental.buyer_chat_id
-                                await bot.send_message(chat_id=cid, text=sanitize_for_funpay(msg))
-
-                    for rental, server in to_expire:
-                        res = await self.vip.revoke_rental_access(rental, server)
-                        if res.ok:
-                            updated = self.assistant.store.update_vip_rental(rental.id, status="expired", last_error="")
-                            if rental.buyer_chat_id:
-                                end_msg = self.vip.build_expiry_buyer_message(rental, server)
-                                if self.bridge:
-                                    await self.bridge.send_funpay_bot_message(rental.buyer_chat_id, end_msg)
-                                elif not self.settings.dry_run:
-                                    cid = int(rental.buyer_chat_id) if rental.buyer_chat_id.isdigit() else rental.buyer_chat_id
-                                    await bot.send_message(chat_id=cid, text=sanitize_for_funpay(end_msg))
-                            if self.bridge and self.bridge.notify_enabled:
-                                extra = f"\n🔄 Новая ссылка: <code>{res.new_invite_link}</code>" if res.new_invite_link else ""
-                                await self.bridge.notify_vip_event(
-                                    f"⏹ <b>VIP-аренда завершена</b>\n"
-                                    f"Сервер: <b>{server.name}</b> · Игрок: <b>{rental.roblox_username or rental.buyer_name}</b>\n"
-                                    f"Итог: {res.detail}{extra}",
-                                    rental=updated,
-                                )
-                            if self.bridge:
-                                await self.bridge.dispatch_next_queued(server)
-                            else:
-                                next_q = await self.vip.activate_next_queued_rental(server, bot=bot)
-                                if next_q is not None and not self.settings.dry_run:
-                                    q_chat = getattr(next_q.get("rental"), "buyer_chat_id", None)
-                                    q_msg = sanitize_for_funpay(next_q.get("buyer_message", ""))
-                                    if q_chat and q_msg:
-                                        q_cid = int(q_chat) if str(q_chat).isdigit() else q_chat
-                                        await bot.send_message(chat_id=q_cid, text=q_msg)
-                        else:
-                            failed = self.assistant.store.update_vip_rental(
-                                rental.id,
-                                status="revoke_failed",
-                                last_error=res.detail,
-                            )
-                            if self.bridge:
-                                prof = (
-                                    f"\n<a href=\"https://www.roblox.com/users/{rental.roblox_user_id}/profile\">Профиль Roblox</a>"
-                                    if rental.roblox_user_id
-                                    else ""
-                                )
-                                await self.bridge.notify_vip_event(
-                                    f"⚠️ <b>Не удалось автоматически убрать игрока [VIP_RENTAL#{rental.id}]</b>\n"
-                                    f"Причина: {res.detail}\n"
-                                    f"Сервер: <b>{server.name}</b> · Игрок: <b>{rental.roblox_username or rental.buyer_name}</b>{prof}",
-                                    rental=failed,
-                                    show_revoke_retry=True,
-                                )
-                except Exception as exc:
-                    logger.debug("VIP rental monitor tick failed: %s", exc)
-
-                if time.time() - self._last_reconcile_ts >= 120:
-                    self._last_reconcile_ts = time.time()
-                    await self._reconcile_recent_paid_sales(bot)
-
-                if time.time() - self._last_roblox_sync_ts >= 3600:
-                    self._last_roblox_sync_ts = time.time()
-                    try:
-                        await self.vip.sync_roblox_vip_servers_and_links()
-                    except Exception as exc:
-                        logger.debug("Hourly Roblox VIP sync failed: %s", exc)
-
-                # Quietly check Roblox cookie health every 30 min (alert max once per 2h)
-                cookie = self.vip.get_cookie()
-                if cookie and self.bridge and self.bridge.notify_enabled:
-                    raw_chk = self.assistant.store.get_setting("roblox_cookie_last_check_ts", "0")
-                    last_chk = float(raw_chk) if raw_chk.replace(".", "", 1).isdigit() else 0.0
-                    if time.time() - last_chk >= 1800:
-                        self.assistant.store.set_setting("roblox_cookie_last_check_ts", str(int(time.time())))
-                        try:
-                            me = await self.vip.client.get_authenticated_user(cookie)
-                            if me is None:
-                                raw_al = self.assistant.store.get_setting("roblox_cookie_alert_ts", "0")
-                                last_al = float(raw_al) if raw_al.replace(".", "", 1).isdigit() else 0.0
-                                if time.time() - last_al >= 7200:
-                                    self.assistant.store.set_setting("roblox_cookie_alert_ts", str(int(time.time())))
-                                    await self.bridge.notify_vip_event(
-                                        "🚨 <b>Cookie Roblox отвязался или аккаунт на проверке!</b>\n"
-                                        "Автовыдача VIP сейчас не сможет добавлять игроков в друзья.\n"
-                                        "Обновите <code>Cookie Roblox</code> в меню <code>/vip</code>!"
-                                    )
-                        except Exception:
-                            pass
-
-                # Daily friend-list vacuum (every 6h): remove lingering expired contacts safely
-                if cookie:
-                    raw_vc = self.assistant.store.get_setting("vip_friends_cleanup_ts", "0")
-                    last_vc = float(raw_vc) if raw_vc.replace(".", "", 1).isdigit() else 0.0
-                    if time.time() - last_vc >= 21600:
-                        self.assistant.store.set_setting("vip_friends_cleanup_ts", str(int(time.time())))
-                        try:
-                            clean_stats = await self.vip.cleanup_stale_friends()
-                            if clean_stats["removed"] > 0:
-                                logger.info(
-                                    "🧹 Авто-пылесос друзей Roblox: удалено %d зависших (всего было %d)",
-                                    clean_stats["removed"],
-                                    clean_stats["checked"],
-                                )
-                        except Exception as exc:
-                            logger.debug("Friends cleanup tick failed: %s", exc)
 
         monitor_task = asyncio.create_task(_smart_monitor_loop())
 

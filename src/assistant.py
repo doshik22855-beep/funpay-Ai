@@ -13,7 +13,6 @@ from src.config import Settings
 from src.memory_engine import SmartMemoryEngine
 from src.memory_store import MemoryStore
 from src.prompts import SELLER_SYSTEM_PROMPT
-from src.roblox_vip import format_vip_occupancy_summary, format_duration_human, format_expiry_msk
 from src.shop_sync import LOTS_CATALOG_SETTING_KEY
 from src.text_sanitizer import sanitize_for_funpay
 
@@ -70,40 +69,6 @@ def _detect_needs_human(user_text: str, reply_text: str) -> bool:
     return any(marker in combined for marker in _HUMAN_ATTN_RE)
 
 
-_VIP_COMPACT_RE = re.compile(
-    r"^-\s*(?:\[#\d+\]\s*)?🎮\s*VIP\s+([^|]+?)\s*\|\s*⏱\s*([^|]+?)\s*\|.*?—\s*([0-9.,]+\s*₽)",
-    re.IGNORECASE,
-)
-
-
-def _compact_lots_for_prompt(lots_text: str) -> str:
-    """Group repetitive 100-line VIP offer rows per game to slash prompt tokens and latency."""
-    lines = lots_text.splitlines()
-    vip_groups: dict[str, list[str]] = {}
-    other_lines: list[str] = []
-    for line in lines:
-        s = line.strip()
-        m = _VIP_COMPACT_RE.match(s)
-        if m:
-            game = m.group(1).strip()
-            tier = re.sub(r"\s*\([^)]*\)", "", m.group(2)).strip()
-            price = m.group(3).strip()
-            vip_groups.setdefault(game, []).append(f"{tier}: {price}")
-        else:
-            other_lines.append(line)
-
-    out_parts: list[str] = []
-    if vip_groups:
-        vip_summary = ["### VIP-серверы Roblox (АВТОВЫДАЧА 24/7 +1ч за отзыв 5★):"]
-        for game, tiers in vip_groups.items():
-            vip_summary.append(f"- VIP {game}: " + " | ".join(tiers))
-        out_parts.append("\n".join(vip_summary))
-    cleaned_other = "\n".join(other_lines).strip()
-    if cleaned_other:
-        out_parts.append(cleaned_other)
-    return "\n\n".join(out_parts)
-
-
 def _load_shop_knowledge(path: Path, store: MemoryStore | None = None) -> str:
     chunks: list[str] = []
     for candidate in (path, path.parent / "funpay_playbook.md"):
@@ -125,7 +90,7 @@ def _load_shop_knowledge(path: Path, store: MemoryStore | None = None) -> str:
     if not lots_text and store is not None:
         lots_text = store.get_setting(LOTS_CATALOG_SETTING_KEY, "").strip()
     if lots_text:
-        chunks.append(_compact_lots_for_prompt(lots_text))
+        chunks.append(lots_text)
 
     return "\n\n".join(chunks)[:32000]
 
@@ -145,51 +110,18 @@ class FunPayAIAssistant:
         self.ai = ai_client
         self.memory = memory_engine or SmartMemoryEngine(store, ai_client)
 
-    def _build_chat_vip_context(self, chat_id: str, buyer_name: str = "") -> str:
+    def _build_chat_orders_context(self, buyer_name: str = "") -> str:
+        if not buyer_name:
+            return ""
         lines: list[str] = []
         seen_orders: set[str] = set()
-        if chat_id:
-            rentals = self.store.list_vip_rentals_by_chat(chat_id)
-            if rentals:
-                servers = {s.id: s for s in self.store.list_vip_servers()}
-                # Keep active/queued/pending first + most recent finished ones (up to 6 total)
-                ordered = sorted(
-                    rentals,
-                    key=lambda r: (
-                        0 if r.status in {"active", "queued", "waiting_nick", "pending_manual"} else 1,
-                        -r.id,
-                    ),
-                )[:6]
-                for r in ordered:
-                    seen_orders.add(r.order_id)
-                    srv = servers.get(r.server_id)
-                    sname = srv.name if srv else f"#{r.server_id}"
-                    members = self.store.list_vip_rental_members(r.id)
-                    nicks = [n for n in [r.roblox_username, *(m.roblox_username for m in members)] if n]
-                    nick_s = ", ".join(nicks) if nicks else "по ссылке"
-                    dur = format_duration_human(r.duration_hours)
-                    if r.status == "active":
-                        mode_lbl = "по VIP-ссылке" if r.access_mode == "link" else f"ник: {nick_s}"
-                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, АКТИВЕН до {format_expiry_msk(r.expires_at)}): VIP {sname} ({dur}), {mode_lbl}")
-                    elif r.status == "queued":
-                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ДОСТУП ЕЩЁ НЕ ВЫДАН — В ОЧЕРЕДИ, таймер НЕ тикает): VIP {sname} ({dur}), выдача будет по VIP-ссылке; при желании доступен автовозврат")
-                    elif r.status == "waiting_nick":
-                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ДОСТУП ЕЩЁ НЕ ВЫДАН — ЖДЁТ ВЫДАЧИ): VIP {sname} ({dur})")
-                    elif r.status == "pending_manual":
-                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ДОСТУП ЕЩЁ НЕ ВЫДАН — ГОТОВИТСЯ): VIP {sname} ({dur})")
-                    elif r.status == "refunded":
-                        lines.append(f"- Заказ #{r.order_id} (ВОЗВРАЩЁН): VIP {sname} ({dur})")
-                    else:
-                        lines.append(f"- Заказ #{r.order_id} (ОПЛАЧЕН, ЗАВЕРШЁН {format_expiry_msk(r.expires_at)}): VIP {sname} ({dur})")
-
-        if buyer_name:
-            for s in self.store.list_recent_sales_for_buyer(buyer_name, limit=6):
-                oid = str(s.get("order_id") or "")
-                if not oid or oid in seen_orders:
-                    continue
-                seen_orders.add(oid)
-                stitle = str(s.get("title") or "Заказ")
-                lines.append(f"- Заказ #{oid} (ОПЛАЧЕН НА FUNPAY): {stitle}")
+        for s in self.store.list_recent_sales_for_buyer(buyer_name, limit=6):
+            oid = str(s.get("order_id") or "")
+            if not oid or oid in seen_orders:
+                continue
+            seen_orders.add(oid)
+            stitle = str(s.get("title") or "Заказ")
+            lines.append(f"- Заказ #{oid} (ОПЛАЧЕН НА FUNPAY): {stitle}")
         return "\n".join(lines)
 
     def _build_system_prompt(
@@ -207,13 +139,9 @@ class FunPayAIAssistant:
         if knowledge:
             parts.append(f"=== База знаний магазина ===\n{knowledge}")
 
-        vip_occupancy = format_vip_occupancy_summary(self.store)
-        if vip_occupancy:
-            parts.append(f"=== Текущая занятость VIP-серверов прямо сейчас ===\n{vip_occupancy}")
-
-        chat_orders = self._build_chat_vip_context(chat_id, buyer_name=buyer_name)
+        chat_orders = self._build_chat_orders_context(buyer_name=buyer_name)
         if chat_orders:
-            parts.append(f"=== Заказы и VIP-аренды этого покупателя в текущем чате ===\n{chat_orders}")
+            parts.append(f"=== Заказы этого покупателя в текущем чате ===\n{chat_orders}")
 
         if buyer_name:
             parts.append(f"Имя/ник покупателя на FunPay: {buyer_name}")

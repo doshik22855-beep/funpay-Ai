@@ -117,7 +117,7 @@ def test_assistant_loads_funpay_playbook_without_truncating_and_flags_scam_dispu
         assert "Пункт 1.1: без ТГ и ДС" in sys_prompt
         assert "ХВОСТ_КАТАЛОГА_НА_МЕСТЕ" in sys_prompt
         assert "Арбитраж" in sys_prompt
-        assert "СТРОГО ЛИЧНЫЙ" in sys_prompt
+        assert "эскроу" in sys_prompt.lower()
         assert out.needs_human is True
 
         # Deprecated memory cleanup removes poisoned shared-server records

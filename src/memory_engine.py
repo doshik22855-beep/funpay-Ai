@@ -30,14 +30,8 @@ _GENERIC_STEMS = {
 }
 
 _FORBIDDEN_GLOBAL_MEMORY_MARKERS = (
-    "через друзей",
-    "в друзья",
-    "заявку в друзья",
-    "servers -> private servers",
-    "private servers",
     "рабочее время",
     "13:10",
-    "сервер общий",
     "простенький скрипт",
     "скрипт на python",
     "скрипт на пайтон",
